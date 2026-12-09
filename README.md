@@ -1,184 +1,270 @@
-# tron-vanity
+# tron-vanity —— 干净的 TRON（波场）GPU 靓号地址生成器
 
-干净、可审计的 TRON（波场）GPU 靓号地址生成器（Windows x64 + OpenCL）。
+这是一个从零实现的波场靓号生成器，功能对标原 trxhao-main / profanity-tron：
+**尾号 N 连、顺子、前后缀/自定义匹配**，OpenCL GPU 加速，但**没有任何回传私钥的后门**。
 
-- 支持：尾号 N 连（6A / 7A / 8A / 9A / 10A+）、顺子、前后缀、高仿、自定义匹配
-- **连号模式会同时检测同长度的 Base58 升序顺子**（例如跑 7A 时也会输出 7 位顺子）
-- **没有任何网络代码**：不联网、不上报、不回传私钥（可断网运行，导入表仅 UCRT + KERNEL32）
-- 私钥基数来自 Windows CSPRNG（BCryptGenRandom），每次启动随机、不打印、不落盘
-- **每个 GPU 候选都会在 CPU 上独立复算校验**后才写入结果，防止内核极罕见误算
-- 结果按命中类型自动分文件保存，每行带生成时间
-- OpenCL：NVIDIA / AMD / Intel 均可，不需要 CUDA Toolkit
+## 目录内容
 
-> 本仓库只包含**源码和脚本**，不包含 exe、不包含任何私钥/地址结果。
-> 预编译 Windows exe 请见 GitHub Releases（如有）；也可以按下方步骤自行构建。
+| 文件 | 说明 |
+|---|---|
+| `tron-vanity.exe` | 主程序（单文件，内嵌 OpenCL 内核，无需 OpenCL SDK） |
+| `生成6A+地址.bat` … `生成10A+地址.bat` | 连号常用模式的一键脚本（9A/10A 也包含） |
+| `生成9位顺子地址.bat` / `生成10位顺子地址.bat` | 9/10 位顺子一键脚本 |
+| `生成自定义前后缀.bat` | 交互式输入前后缀（支持 ? 通配） |
+| `生成高仿地址.bat` | 读取 address.txt，仿制其前 3 / 后 4 位 |
+| `address.txt` | 高仿模式的目标地址列表（一行一个） |
+| `diy.txt` | 自定义模式示例（前/后段模板） |
+| `verify.mjs` + `node_modules/` | 独立的“私钥→地址”校验脚本（单文件） |
+| `verify_all.mjs` | 一键校验所有分类结果文件（私钥→地址 + 分类正确性） |
+| `校验输出.bat` | 一键校验所有分类结果文件（verify_all.mjs） |
+| `打开结果文件夹.bat` | 打开结果所在文件夹 |
+| `source.zip` | 完整可编译源码（C++ host + OpenCL kernel + 构建脚本） |
+
+> ⚠️ **不要把运行目录/结果文件发给别人**：本程序包本身不包含任何私钥或地址；但运行后生成的 `*地址.txt`、`found.txt`、`运行状态.txt` 里含有明文私钥，只属于你自己。分享程序时只分享这个程序包（或只发 exe），不要分享运行目录。
+
+## 配置文件模式（推荐，不用改 bat）
+
+除了命令行模式，程序支持 **配置文件模式**：把常用设置写进 exe 同目录的 `tron-vanity.ini`，双击 `按配置文件运行.bat` 即可。**无参数启动时才会读取该文件**；用旧的一键 bat（带命令行参数）时仍以命令行为准。
+
+示例：
+
+```ini
+# 通用
+device=0
+inverse_multiple=4096
+batch=16
+local=64
+max_hits=0
+
+# 目标：7A+ 开跑；只输出 8 位及以上顺子（顺子位数独立于连号位数）
+lianhao_hou=7
+shunzi_hou=8
+```
+
+- `lianhao_hou=N`：输出 N 位及以上连号；0=关闭，按实际命中位数自动分文件；
+- `shunzi_hou=N`：**独立**设置顺子位数；0=关闭，只输出 ≥N 位的顺子；
+- 同一地址若同时满足多个规则，会**分别写入多个分类文件**（同一私钥允许出现在多个文件里）；
+- 还可配置 `inverse_multiple / batch / local / max_hits / device / inverse_size / output`。
+
+### 高仿：独立文件配置（不放进主配置）
+
+高仿/自定义目标放在独立文件 `match.txt` 中；**存在 match.txt 才启用**，不需要时删除/改名即可，主配置不用改：
+
+```ini
+# match.txt（方式一：地址列表）
+file=address.txt
+qian=3
+hou=4
+# 方式二：直接前后缀（? 通配）
+# prefix=TAb
+# suffix=xyz
+```
+
+- 文件方式命中 → `高仿地址.txt`；内联前后缀命中 → `自定义地址.txt`；
+- `address.txt` 每行一个目标地址，`?` 为通配符；
+- 仓库/发布包里有 `match.txt.example`，改名为 `match.txt` 即启用。
+
+### 组合模式下的结果文件
+
+- 连号 → `7A数字地址.txt / 7A字母地址.txt / 8A...`（按实际位数）
+- 顺子 → `N位顺子地址.txt`（按实际位数）
+- 高仿 → `高仿地址.txt`；自定义 → `自定义地址.txt`
+- **同一私钥可同时出现在多个文件中**（例如同时满足 7A 和 8 位顺子）
+- 控制台 `hits` 统计的是“唯一命中地址数”，文件行数可能更多（同一地址多分类）。
+
+> 注意：旧的一键 bat 走命令行模式，例如 `--mode lianhao --hou 7` 会输出 7A + 同长度 7 位顺子；配置文件模式下顺子位数由 `shunzi_hou` 独立决定（可实现“7A+ 开跑，只要 8 位以上顺子”）。
+
+## 结果文件在哪里？（重要）
+
+**默认位置：`tron-vanity.exe` 所在目录（程序所在目录）**，并且**按命中类型自动分文件保存**；文件不存在会自动创建，之后追加。
+
+| 实际命中 | 保存文件（示例） |
+|---|---|
+| 6 位连号、尾字符是数字（0-9） | `6A数字地址.txt` |
+| 6 位连号、尾字符是字母 | `6A字母地址.txt` |
+| 8 位连号、尾字符是数字 | `8A数字地址.txt` |
+| 8 位连号、尾字符是字母 | `8A字母地址.txt` |
+| 9 位连号、尾字符是数字/字母 | `9A数字地址.txt` / `9A字母地址.txt` |
+| 10 位及以上连号 | `10A数字地址.txt` / `10A字母地址.txt`（位数自动递增，无上限） |
+| 6 位顺子（Base58 序号连续） | `6位顺子地址.txt` |
+| 9 位 / 10 位顺子 | `9位顺子地址.txt` / `10位顺子地址.txt` |
+| 高仿模式（--file） | `高仿地址.txt` |
+| 自定义前后缀（--prefix/--suffix） | `自定义地址.txt` |
+
+说明：
+- 跑 6A 时如果实际出了 7A/8A，会根据**实际连号位数**分别写入 `7A…` / `8A…` 文件，不会混在 6A 文件里。
+- 分类依据是**实际地址**（不是命令行参数）：例如参数 `--hou 6` 但命中 8A，就会写入 `8A…地址.txt`。
+- 程序启动时会打印**结果目录**；每次命中会显示本条的**生成时间**（不再打印保存路径）；退出时再次打印目录。
+- 想恢复“全部写到一个文件”的旧模式：加参数 `--output found.txt`（此时所有命中都写入该文件）。
+- 旧版生成过的 `found.txt` 仍保留在本目录作为备份；新版默认不再写它。
+- **所有文件里都是明文私钥**，请立即备份并加密保存，不要外传。
 
 ## 快速开始
 
-### 方式 A：使用 Release（推荐）
+直接双击对应 .bat，或在命令行运行：
 
-1. 下载 Release 里的 Windows 包并解压（例如 `tron-vanity-windows.zip`）；
-2. 双击 `生成6A+地址.bat`（或 7A/8A/9A/10A/顺子/高仿/自定义脚本）；
-3. 命中会自动保存到程序所在目录，按类型分文件；
-4. 校验结果：先 `npm install`，再双击 `校验输出.bat`（或 `node verify_all.mjs .`）。
+```
+tron-vanity.exe --mode lianhao --hou 6           # 尾号 6 位相同（6A，含 7A/8A…）
+tron-vanity.exe --mode shunzi  --hou 6           # 尾号 6 位顺子（Base58 序号连续）
+tron-vanity.exe --mode match --file address.txt --qian 3 --hou 4   # 仿前3后4
+tron-vanity.exe --mode match --prefix TAb --suffix xyz             # 指定前后缀
+tron-vanity.exe --mode match --prefix "" --suffix abcde            # 只指定后缀
+```
 
-### 方式 B：从源码构建
+命中结果会实时打印并追加写入 **found.txt**，格式：
 
-要求：
+```
+Key: <64位十六进制私钥>  Address: <T 开头的 TRON 地址>
+```
 
-- Windows 10/11 x64
-- [Zig](https://ziglang.org/download/) 0.14.x（加入 PATH，或设置环境变量 `ZIG` 指向 `zig.exe`）
-- 显卡驱动自带 OpenCL 1.2+ 运行时（NVIDIA/AMD/Intel 驱动均可）
-
-`@powershell
-set ZIG=C:\zig\zig.exe
-powershell -ExecutionPolicy Bypass -File .\build.ps1
-copy build\tron-vanity.exe .
-`@
-
-构建产物是 `build\tron-vanity.exe`。把它复制到仓库根目录（与 `.bat` 同级）即可双击使用。
-更完整的发布打包可用 `make_release.ps1`（会生成干净的 release 目录/zip，不会带入任何结果文件）。
-
-## 使用
-
-`@
-tron-vanity.exe --mode lianhao --hou 6
-tron-vanity.exe --mode shunzi  --hou 6
-tron-vanity.exe --mode match --file address.txt --qian 3 --hou 4
-tron-vanity.exe --mode match --prefix TAb --suffix xyz
-tron-vanity.exe --mode match --prefix "" --suffix abcde
-`@
-
-参数：
+## 参数
 
 | 参数 | 说明 |
 |---|---|
-| `--mode lianhao / shunzi / match` | 模式：连号 / 顺子 / 前后缀匹配 |
-| `--hou N` | 连号/顺子模式：尾号匹配位数；match 模式：后缀位数 |
-| `--qian N` | match 模式：前缀位数 |
-| `--file FILE` | match 模式：目标地址模板文件（一行一个，`?` 为通配符） |
-| `--prefix STR` / `--suffix STR` | match 模式：直接指定前后缀（`?` 通配） |
+| `--mode lianhao\|shunzi\|match` | 模式 |
+| `--hou N` | 尾号匹配长度（连号/顺子） |
+| `--file FILE` | 匹配模式：目标地址模板文件（一行一个，可用 ? 通配） |
+| `--qian N` / `--hou N` | 匹配模式：比较前 N 位 / 后 N 位 |
+| `--prefix STR` / `--suffix STR` | 匹配模式：直接给前后缀字符串（? 通配） |
 | `--device N` | 选择第 N 块 GPU（默认 0） |
-| `--inverse-size N` | 内核批处理参数，默认 255（一般不用改） |
-| `--inverse-multiple N` | 每轮搜索点数 = inverse-size × N，默认 4096（越大越快越占显存） |
-| `--local N` | OpenCL local work size，默认 64 |
-| `--batch N` | 主机同步前排队轮数，默认 16 |
-| `--output FILE` | 可选：让所有命中写入同一个文件（默认不指定，按类型分文件） |
+| `--inverse-size N` | 内核批处理参数（默认 255，不懂勿改） |
+| `--inverse-multiple N` | 每轮搜索点数 = 255×N（默认 4096，越大越快越占显存） |
+| `--output FILE` | 输出文件（默认 found.txt） |
 | `--max-hits N` | 命中 N 条后停止（0 = 不限） |
+| `--local N` | OpenCL local work size（默认 64） |
+| `--batch N` | 每次主机同步前排队的轮数（默认 16，越大主机开销越小） |
 | `--list` | 列出可用 GPU |
 | `--help` | 帮助 |
 
-### 结果文件
-
-默认位置：`tron-vanity.exe` 所在目录；文件不存在会自动创建并追加。
-
-| 实际命中 | 保存文件 |
-|---|---|
-| 6 位连号、尾字符是数字 / 字母 | `6A数字地址.txt` / `6A字母地址.txt` |
-| 连号模式同时命中的 N 位顺子 | `N位顺子地址.txt`（按实际位数） |
-| 7A / 8A / 9A / 10A 及以上 | 同理 `7A数字地址.txt`、`8A字母地址.txt` … 位数自动递增 |
-| N 位顺子 | `N位顺子地址.txt` |
-| 高仿模式（`--file`） | `高仿地址.txt` |
-| 自定义前后缀 | `自定义地址.txt` |
-
-- 分类依据是**实际命中地址**（例：跑 `--hou 6` 但出了 8A，会存到 `8A…地址.txt`）；
-- **连号模式同时找顺子**：`--mode lianhao --hou 7` 既找 7A，也会检测 7 位顺子并写入 `7位顺子地址.txt`（出现 8 位顺子则写 `8位顺子地址.txt`）；顺子定义与 `--mode shunzi` 一致（Base58 字母表序号升序连续）。
-- 每行格式：`Key: <64位十六进制私钥>  Address: <T 开头地址>  生成时间: YYYY-MM-DD HH:MM:SS`；
-- 指定 `--output found.txt` 时恢复“全部写到一个文件”的模式；
-- 旧版生成的 `found.txt` 只是历史文件，新版默认不写它；
-- 每次命中会在控制台显示生成时间；程序启动/退出会显示结果目录；
-- 若目标目录写入失败，会自动改存到 `%TEMP%\tron-vanity_found.txt`（并在控制台提示），不会丢命中；
-- 运行期间会持续更新 `运行状态.txt`（每 5 秒记录 round / speed / hits），可用来判断程序是否真的在计算。
-
-> ⚠️ **私钥安全**：结果文件里是明文私钥。只保存在可信/离线机器，及时加密备份，不要上传网盘、聊天软件或 Git 仓库。分享程序时只分享 Release 包或 exe，不要分享运行目录。
-
-## 命中概率与性能
-
-以 RTX 5070 Ti Laptop ≈200 MH/s 为例：
+## 命中概率与参考耗时（以 RTX 5070 Ti Laptop ≈200 MH/s 为例）
 
 | 目标 | 概率 | 平均耗时 |
 |---|---|---|
-| 6A | 1/58^5 ≈ 1/6.6e8 | 约 3–4 秒 |
+| 6A（尾号6连） | 1/58^5 ≈ 1/6.6e8 | 约 3–4 秒 |
 | 7A | 1/58^6 ≈ 1/3.8e10 | 约 3 分钟 |
 | 8A | 1/58^7 ≈ 1/2.2e12 | 约 3 小时 |
 | 9A | 1/58^8 ≈ 1/1.3e14 | 约 7 天 |
-| 10A | 1/58^9 ≈ 1/7.4e15 | 约 1 年（不建议实际等待） |
-| 顺子 N 位 | 约 1/58^(N-1) | 与 N 连号同量级 |
+| 10A | 1/58^9 ≈ 1/7.4e15 | 约 1 年（理论上限，不建议实际等待） |
+| 顺子 6 位 | 约 1/58^5 | 与 6A 同量级 |
+| 顺子 9/10 位 | 约 1/58^8、1/58^9 | 与 9A/10A 同量级 |
 
-速度与 `--inverse-multiple` 相关（RTX 5070 Ti Laptop 实测）：1024 ≈100 MH/s，2048 ≈150 MH/s，4096 ≈210 MH/s，8192 ≈230 MH/s，16384 ≈230 MH/s（显存约 800 MB）。显存 4GB 以上建议 4096–8192，显存充足可用 16384。以上为参考值，不同显卡/散热/驱动差异较大。
+（顺子按 Base58 字母表序号连续计算，比原软件的“仅数字顺子”更通用。9A/10A 的“平均耗时”按 230 MH/s 估算，仅数学期望，实际可能更久；原版宣传“出 10A 几率更大”没有数学依据，10A 就是 58⁻⁹ 的概率。）
 
-## 支持的显卡
+## 支持的显卡 / 换卡性能预期
 
-- NVIDIA GTX 900 及以后（Maxwell/Pascal/Turing/Ampere/Ada/Blackwell）
-- AMD Radeon（GCN/RDNA，安装 AMD 驱动自带 OpenCL 运行时）
-- Intel Arc / 核显（安装 Intel 驱动 OpenCL 运行时）
+**支持任何带 OpenCL 1.2+ 驱动的 64 位 Windows GPU**，不需要 CUDA Toolkit、不需要重新编译：
 
-程序通过系统 `OpenCL.dll` 运行；`--list` 查看设备，`--device N` 选择。每次进程只使用一张 GPU；多卡可复制多份程序目录分别指定 `--device`（输出到不同目录，避免并发写同一文件）。不需要 CUDA Toolkit。
+- NVIDIA：GTX 900 系列及以后（Maxwell/Pascal/Turing/Ampere/Ada/Blackwell，含 40/50 系）；
+- AMD Radeon（GCN/RDNA 系，需安装 AMD 驱动自带的 OpenCL 运行时）；
+- Intel Arc / 核显（需安装 Intel 驱动 OpenCL 运行时）；
+- 程序通过系统 `OpenCL.dll` 运行；用 `--list` 查看设备，`--device N` 选择。
+- 每次进程只使用一张 GPU；多卡可复制多份程序目录，分别加 `--device 0 / --device 1` 运行（输出文件建议用不同目录或 `--output` 分开，避免并发写同一文件）。
 
-## 安全设计与自行验证
+**换台式机 RTX 5080 的预期（估算，非实测）**
 
-1. **无网络代码**：最终 exe 的导入表只有 UCRT + KERNEL32（OpenCL/bcrypt 通过 LoadLibrary 动态加载），没有 winsock/wininet/winhttp/libcurl；字符串中没有 http(s) 地址或上传参数。可断网运行；也可用 `dumpbin /imports tron-vanity.exe` 或 PE 工具自查。
-2. **CSPRNG 随机基数**：每次启动用 BCryptGenRandom 生成 256 位基数并 reduce mod n，不打印、不保存。
-3. **CPU 复核每个命中**：用独立实现的 secp256k1 + Keccak-256 + Base58Check 重新推导地址，只有完全一致且满足模式才输出。
-4. **异步控制台输出**：控制台打印被阻塞（如中文 Windows 下鼠标选中文字）不会暂停 GPU 计算。
-5. **心跳与兜底**：`运行状态.txt` 每 5 秒记录状态；写入失败自动改存到 `%TEMP%\tron-vanity_found.txt`。
-6. **缓存说明**：首次运行会在 exe 同目录生成 `precomp.bin`（522,240 字节的 secp256k1 预计算表缓存，不含私钥），可删除，会自动重建。
-7. **不做断点续跑**：每次启动使用新的随机基数，不保存基数（安全优先）。
+| 显卡 | 实测/估算算力 | 相对 5070 Ti Laptop |
+|---|---|---|
+| RTX 5070 Ti Laptop（本机实测） | **约 210–230 MH/s**（`--inverse-multiple 16384`） | 1.0× |
+| RTX 5080 台式（估算） | **约 450–650 MH/s** | **约 2.2–2.9×** |
 
-> 说明：GPU 内核（profanity 系数学）在极罕见的输入上可能出现点运算边界错误，产生“假命中”；本工具会在 CPU 复核时丢弃并打印 `[warn] found candidate but CPU verification failed`。这是正常的保护行为，不是程序错误。如果该警告每分钟出现多次，请检查显卡是否超频/降压不稳定。
+估算依据：5080 桌面版约 10752 CUDA 核 @ ~2.6 GHz、360W 持续功耗；5070 Ti Laptop 约 5888 核 @ ~1.5–1.7 GHz、约 140W。考虑 OpenCL 实际效率，提升通常不会线性，预计 **2.5 倍左右**；显存 16GB 可以把 `--inverse-multiple` 拉到 16384～32768。
+
+命中时间按 550 MH/s 估算：6A ≈ 1.2 秒、7A ≈ 1 分钟、8A ≈ 1.1 小时、9A ≈ 2.7 天、10A ≈ 5 个月（仍不建议实际等 10A）。
+
+## 性能调优（以及“为什么原版面板看起来更快”）
+
+`--inverse-multiple` 控制每轮搜索的点数，`--batch` 控制主机同步频率。本机实测（RTX 5070 Ti Laptop, 46 CU，batch=16/local=64）：
+
+| inverse-multiple | 实测面板速度 | 显存占用（3 个点缓冲） |
+|---|---|---|
+| 1024 | ≈100 MH/s | ≈50 MB |
+| 2048 | ≈150 MH/s | ≈100 MB |
+| 4096（默认） | ≈210–216 MH/s | ≈200 MB |
+| 8192 | ≈228–230 MH/s | ≈400 MB |
+| 16384（推荐追求最高速度） | ≈230 MH/s | ≈800 MB |
+
+**关于“原版更快”的说明**：用固定概率的 6A 命中次数做真实测速（6A 概率 1/58^5）：
+- 原版（已去后门版）95 秒命中 38 个 6A → 真实约 **270 MH/s**，但它的面板显示 **346 MH/s**（其内部速度统计偏乐观约 25–30%）；
+- 本工具 95 秒命中 43 个 6A（统计上同一量级），面板显示的是真实 keys/s（约 230 MH/s，受命中随机波动影响）。
+- 另外本工具旧版本默认参数保守（inverse-multiple=1024 + 每轮同步），面板只有约 100 MH/s，因此看起来像“原版的四分之一”。新版本默认已改为 4096 + 批量提交，并可用 `--inverse-multiple 16384` 追平原版真实速度。
+
+显存 4GB 以上建议 4096～8192；显存充足时用 16384。
+
+## 安全设计（重点）
+
+1. **程序没有任何网络代码。** 最终 exe 的导入表只有 UCRT + KERNEL32（可用 `dumpbin`/PE 工具核对），没有 winsock/wininet/winhttp/libcurl；字符串里也没有任何 http(s) 地址或上传参数。它不依赖网络、不联网检查、不发送任何数据，断网可跑。
+2. **私钥基数来自 Windows 系统 CSPRNG（BCryptGenRandom）**，每次启动都重新生成 256 位随机基数，并且不打印、不保存。每次运行生成的地址互不相关；不存在原版 config.txt 为空时基数退化为 `...,0,2,0` 的问题。
+3. **每一条命中都会在 CPU 上独立复算校验**：用 secp256k1 + Keccak-256 + Base58Check 从私钥重新推导地址，只有和内核找到的地址完全一致、且满足你设定的模式才输出。这样可以避免 GPU 内核“极端罕见点运算边界情况”造成错误配对（原版 profanity 系工具存在该风险）。
+4. **不保存/不上传基数**，不会出现“别人填一样基数可以跑出同样地址”的问题。
+5. 完整源码随附（source.zip / 工作区 tron-vanity 目录），可自己用 Zig 重新编译核对。
+6. 输出的是明文私钥（found.txt），请仅在干净离线机器生成，并自行加密保存。
 
 ## 独立校验
 
-`@powershell
-npm install
+（需要 Node.js）校验所有分类文件：
+
+```
 node verify_all.mjs .
-# 或针对单个文件：
-node verify.mjs found.txt lianhao 6
-`@
+```
 
-`verify_all.mjs` 会逐条用 @noble/secp256k1 重新推导地址，并检查文件名的“几A/字母数字/顺子”分类是否与地址一致。
+或双击 `校验输出.bat`。脚本会逐条用 @noble/secp256k1 重新推导地址，并检查文件名的“几A/字母/数字/顺子”分类是否与地址一致。单个文件也可用 `verify.mjs`。
 
-## 仓库结构
+## 跑了很久没出地址？（重要）
 
-`@
-.
-├─ src/                  C++ host（OpenCL 动态加载、secp256k1/Keccak/SHA256/Base58、预计算、CPU 复核）
-├─ kernel/tron.cl        OpenCL 内核（点运算 + TRON 地址 + 匹配规则）
-├─ *.bat                 Windows 一键脚本（GBK 编码）
-├─ docs/
-│  ├─ 快速开始.md
-│  ├─ SECURITY.md
-│  └─ RELEASE.md
-├─ build.ps1             构建主程序
-├─ build_selftest.ps1    密码学自检
-├─ build_probe.ps1       OpenCL 设备探测
-├─ make_release.ps1      生成干净的 Windows 发布包（不含结果文件）
-├─ verify.mjs / verify_all.mjs   独立校验脚本
-├─ package.json          校验脚本依赖
-├─ LICENSE               MIT（本项目原创代码）
-├─ NOTICE.md             第三方算法来源与许可说明
-└─ CHANGELOG.md
-`@
+- **先看 `round` 数字**：每轮约 104 万点。`round=44944` 表示只算了约 47 亿个 key，按 214 MH/s 只有 **约 3 分 40 秒**的实际计算时间，不是 3 小时——说明电脑睡眠/合盖/窗口暂停了大部分时间。
+- **写入失败不会再丢命中**：若目标文件夹无法写入，会自动改存到 `%TEMP%\tron-vanity_found.txt` 并在控制台提示。
 
-> `*.bat` 使用 GBK 编码（cmd 需要），在 GitHub 网页上可能显示为乱码，下载到 Windows 后正常。
+- **先看 `运行状态.txt`**：程序每 5 秒把 `round / speed / hits / 开始时间` 写进去。如果 round 数字不涨，说明进程没有在中计算（被暂停了），不是程序没找到。
+- 常见“假运行”原因：
+  1. **在控制台窗口里用鼠标选中了文字**（Windows QuickEdit 特性会把程序暂停）——新版已改为**异步输出**，选中文字不再影响计算；但旧版会停住。
+  2. **笔记本合盖/手动睡眠**：程序会请求系统不要空闲睡眠，但合盖、按电源键睡眠、关闭窗口仍会暂停。
+  3. 控制台按了 **Ctrl+S**（会暂停输出/程序），按 **Ctrl+Q** 恢复。
+  4. 运行的是修复前旧 exe（中文路径写不进去，会不停打印“无法写入结果文件”）。
+- 7A 的期望时间：约 `58^6 ≈ 380 亿` 个 key，按 200 MH/s **平均约 3 分钟**一个；如果跑了 10 分钟还没有、且 `运行状态.txt` 的 round 一直在涨，可以发我 `运行状态.txt` 的内容帮你看。
+- 8A 约 2.2 万亿 key ≈ 3 小时；9A ≈ 7 天。
+
+## 看到 “[warn] found candidate but CPU verification failed” 怎么办？
+
+这是**正常的自我保护**，不用管：
+
+- GPU 内核（profanity 系数学）在极罕见的输入上可能出现点运算边界错误，产生一个“假命中”；
+- 本工具对**每个**候选都会在 CPU 上重新推导地址校验，假命中会被直接丢弃，不会写出错误私钥/地址；
+- 已保存的命中都是 CPU 复核通过的，可用 `校验输出.bat` 验证；
+- 通常几小时才偶尔出现一次；如果**每分钟出现多次**，可能是显卡超频/降压不稳定，建议恢复默认频率再跑。
 
 ## 常见问题
 
-- **no OpenCL GPU devices / 创建上下文失败**：安装最新显卡驱动；本程序使用系统 OpenCL 运行时，不需要 CUDA Toolkit。
-- **跑了很久没出地址？** 先看 `运行状态.txt` 的 `round` 是否在涨。每轮约 104 万点，`round=44944` 只代表约 3 分 40 秒的实际计算（214 MH/s）；如果 round 长时间不动，说明程序被暂停：常见原因是笔记本睡眠/合盖、在控制台里用鼠标选中文字（旧版）、按了 Ctrl+S、窗口被关闭。新版已异步输出且会阻止空闲睡眠，但合盖/手动睡眠仍会暂停。
-- **`[warn] found candidate but CPU verification failed`**：见上文“安全设计”第 7 条，正常保护行为。
-- **`precomp.bin` 是什么？** 预计算缓存，522,240 字节，不含私钥，可删、自动重建。
-- **速度变慢/掉速**：笔记本散热或功耗限制会导致降频，插电、性能模式、散热垫可改善。
-- **能找到旧版 found.txt 吗？** 只是历史遗留文件，新版默认写分类文件；如需单文件模式请显式 `--output found.txt`。
+- **提示 no OpenCL GPU devices / 创建上下文失败**：请安装最新显卡驱动（NVIDIA/AMD/Intel 均可）。本程序通过系统 `OpenCL.dll` 使用 GPU，不需要 CUDA Toolkit。
+- **想用 CUDA 更高性能？** 本工具不依赖 CUDA；OpenCL 在 NVIDIA 上已经能跑到约 200 MH/s（与该显卡上的原版 profanity 系工具相当）。
+- **显存不足/被其他程序占用**：降低 `--inverse-multiple`。
+- **程序每次启动会在同目录生成 precomp.bin（约 510KB）**：这是椭圆曲线预计算表缓存，可删除，下次启动会自动重建（约 0.06 秒）。
+- **想停止**：Ctrl+C 会在当前轮结束后退出（结果文件已实时刷新）。
+- **不续跑**：每次启动使用新的随机基数，不能跨进程续跑；这是为了安全（不保存基数）。
 
-## 许可证与免责声明
+## 与原 trxhao-main / profanity-tron 的区别
 
-- 本项目原创代码（`src/`、构建/校验脚本、文档）采用 [MIT License](LICENSE)。
-- `kernel/tron.cl` 中的 secp256k1 大数/点运算、批量求逆与 Keccak 结构参考/派生自已归档项目 [johguse/profanity](https://github.com/johguse/profanity)（该仓库未附明确 License）。本仓库无意对这部分派生代码主张 MIT 授权，详见 [NOTICE.md](NOTICE.md)。**建议仅用于个人学习/研究/合法收藏，商业化或再分发前请自行评估许可风险。**
-- 本工具仅用于生成自己合法拥有的钱包靓号；请勿用于地址投喂、仿冒、诈骗等违法用途。
-- 生成的私钥安全由使用者自负；请只在可信、离线、无恶意软件的环境中生成和保存私钥。
+| 项目 | 原 trxhao-main | 本工具 |
+|---|---|---|
+| 私钥回传 | **有，隐藏 HTTP 后门** | **无任何网络代码** |
+| 私钥随机性 | 空 config.txt 时基数退化、可被爆破 | 每次运行 256 位 CSPRNG 随机基数 |
+| 命中校验 | 无（有极小概率错误配对） | **每条命中 CPU 独立复算校验** |
+| 源码 | 闭源、被 hex patch | 附完整源码，可重编 |
+| 高仿/连号/顺子 | 支持 | 支持（顺子更通用） |
+| 私钥输出 | 明文 txt | 明文 txt（请离线保管） |
 
-## 致谢
+## 构建方法（可选）
 
-- [johguse/profanity](https://github.com/johguse/profanity)：OpenCL 点运算/批求逆思路
-- [@noble/secp256k1](https://github.com/paulmillr/noble-secp256k1) 与 [@noble/hashes](https://github.com/paulmillr/noble-hashes)：独立校验脚本使用
+需要 Zig 0.14+（本工作区 `toolchain\zig\zig.exe`）：
+
+```
+cd tron-vanity
+powershell -ExecutionPolicy Bypass -File .\build.ps1
+```
+
+会生成 `build\tron-vanity.exe`。源码位于 `src/`（host）与 `kernel/tron.cl`（OpenCL 内核）。
+
+## 许可与免责声明
+
+- 内核的椭圆曲线/批求逆/Keccak 结构参考了已归档的开源项目 johguse/profanity（该仓库已停止维护且未附明确 License）；本工具仅在数学/算法层面重写并使用，**仅建议个人研究与合法收藏用途，不建议再分发或商业使用**。使用前请自行评估许可与所在地法律。
+- 本工具用于生成合法拥有的钱包靓号地址；请勿用于地址投喂、仿冒他人、诈骗等违法行为。
+- 生成的私钥安全责任由使用者自负：请只在可信、离线、无恶意软件的机器上生成和保存私钥。

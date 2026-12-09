@@ -19,6 +19,7 @@
 #include <mutex>
 #include <condition_variable>
 #include <deque>
+#include <utility>
 
 #ifdef TRON_EMBED_KERNEL
 #include "kernel_embed.h"
@@ -43,6 +44,12 @@ struct Options {
     long long maxHits = 0;
     int batch = 16;
     bool listOnly = false;
+    int alsoSeq = 0;
+    std::string matchFile;
+    int matchQian = 0, matchHou = 0;
+    std::vector<std::string> matchPatterns;
+    bool combo = false;
+    std::string configPath;
 };
 
 static void printfU(const char* fmt, ...);
@@ -90,6 +97,7 @@ static bool parseArgs(int argc, char** argv, Options& o) {
         else if (a=="--output") { o.output = need("--output"); o.outputExplicit = true; }
         else if (a=="--max-hits") o.maxHits = atoll(need("--max-hits"));
         else if (a=="--batch") o.batch = atoi(need("--batch"));
+        else if (a=="--config") o.configPath = need("--config");
         else { fprintf(stderr,"unknown argument: %s\n", a.c_str()); return false; }
     }
     if (o.mode != "lianhao" && o.mode != "shunzi" && o.mode != "match") {
@@ -331,6 +339,122 @@ static bool writeUtf8FileOverwrite(const std::string& path, const std::string& c
     return ok && written == (DWORD)content.size();
 }
 
+
+// ---------------- config-file support ----------------
+static bool fileExistsU8(const std::string& path) {
+    std::wstring w = utf8ToWide(path);
+    return GetFileAttributesW(w.c_str()) != INVALID_FILE_ATTRIBUTES;
+}
+static bool readUtf8File(const std::string& path, std::string& out) {
+    std::wstring w = utf8ToWide(path);
+    HANDLE h = CreateFileW(w.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER sz{};
+    if (!GetFileSizeEx(h, &sz)) { CloseHandle(h); return false; }
+    out.resize((size_t)sz.QuadPart);
+    DWORD got = 0;
+    BOOL ok = ReadFile(h, out.data(), (DWORD)out.size(), &got, nullptr);
+    CloseHandle(h);
+    if (!ok) return false;
+    out.resize(got);
+    return true;
+}
+static std::string trimU8(const std::string& s) {
+    size_t a = 0, b = s.size();
+    while (a < b && (s[a]==' '||s[a]=='\t'||s[a]=='\r'||s[a]=='\n')) a++;
+    while (b > a && (s[b-1]==' '||s[b-1]=='\t'||s[b-1]=='\r'||s[b-1]=='\n')) b--;
+    return s.substr(a, b-a);
+}
+static std::vector<std::pair<std::string,std::string>> parseKV(const std::string& text) {
+    std::vector<std::pair<std::string,std::string>> res;
+    size_t pos = 0;
+    while (pos <= text.size()) {
+        size_t nl = text.find('\n', pos);
+        std::string line = text.substr(pos, nl==std::string::npos ? std::string::npos : nl-pos);
+        pos = (nl==std::string::npos) ? text.size()+1 : nl+1;
+        line = trimU8(line);
+        if (line.empty() || line[0]=='#' || line[0]==';' || line[0]=='[') continue;
+        size_t eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        std::string k = trimU8(line.substr(0,eq));
+        std::string v = trimU8(line.substr(eq+1));
+        for (auto& c : k) c = (char)tolower((unsigned char)c);
+        size_t cm = v.find_first_of("#;");
+        if (cm != std::string::npos) v = trimU8(v.substr(0,cm));
+        res.push_back({k,v});
+    }
+    return res;
+}
+static std::string kvGet(const std::vector<std::pair<std::string,std::string>>& kv, const std::string& key) {
+    for (auto& x : kv) if (x.first == key) return x.second;
+    return "";
+}
+static bool loadMainConfig(const std::string& path, Options& o, std::string& err) {
+    std::string text;
+    if (!readUtf8File(path, text)) { err = "cannot read " + path; return false; }
+    auto kv = parseKV(text);
+    o.hou = 0;
+    o.alsoSeq = 0;
+    for (auto& x : kv) {
+        const std::string& k = x.first;
+        const std::string& v = x.second;
+        if (k == "device") o.device = atoi(v.c_str());
+        else if (k == "inverse_size") o.inverseSize = atoi(v.c_str());
+        else if (k == "inverse_multiple") o.inverseMultiple = atoi(v.c_str());
+        else if (k == "batch") o.batch = atoi(v.c_str());
+        else if (k == "local") o.localWork = atoi(v.c_str());
+        else if (k == "max_hits") o.maxHits = atoll(v.c_str());
+        else if (k == "output") { o.output = v; o.outputExplicit = !v.empty(); }
+        else if (k == "lianhao_hou") o.hou = atoi(v.c_str());
+        else if (k == "shunzi_hou") o.alsoSeq = atoi(v.c_str());
+    }
+    if (o.hou < 0 || o.hou > 33) { err = "lianhao_hou must be 0..33"; return false; }
+    if (o.alsoSeq < 0 || o.alsoSeq > 33) { err = "shunzi_hou must be 0..33"; return false; }
+    if (o.inverseMultiple < 1 || o.inverseMultiple > 65536) { err = "inverse_multiple out of range"; return false; }
+    if (o.batch < 1 || o.batch > 64) { err = "batch out of range"; return false; }
+    return true;
+}
+static bool loadMatchConfig(const std::string& path, Options& o, std::string& err) {
+    std::string text;
+    if (!readUtf8File(path, text)) { err = "cannot read " + path; return false; }
+    auto kv = parseKV(text);
+    std::string file = kvGet(kv, "file");
+    std::string prefix = kvGet(kv, "prefix");
+    std::string suffix = kvGet(kv, "suffix");
+    int qian = atoi(kvGet(kv, "qian").c_str());
+    int hou  = atoi(kvGet(kv, "hou").c_str());
+    o.matchPatterns.clear();
+    o.matchFile.clear();
+    if (!file.empty()) {
+        if (qian < 0 || hou < 1 || qian + hou > 34) { err = "match.txt: qian/hou invalid for file mode"; return false; }
+        std::string fp = file;
+        if (!(fp.size() >= 2 && fp[1] == ':')) fp = exeDir() + "\\" + fp;
+        std::string pt;
+        if (!readUtf8File(fp, pt)) { err = "cannot read match pattern file: " + fp; return false; }
+        size_t pos = 0;
+        while (pos <= pt.size()) {
+            size_t nl = pt.find('\n', pos);
+            std::string line = trimU8(pt.substr(pos, nl==std::string::npos ? std::string::npos : nl-pos));
+            pos = (nl==std::string::npos) ? pt.size()+1 : nl+1;
+            if (line.empty() || line[0]=='#') continue;
+            if ((int)line.size() < qian + hou) { err = "match pattern too short: " + line; return false; }
+            o.matchPatterns.push_back(line);
+        }
+        if (o.matchPatterns.empty()) { err = "match pattern file is empty"; return false; }
+        o.matchQian = qian;
+        o.matchHou = hou;
+        o.matchFile = fp;
+    } else {
+        if (prefix.empty() && suffix.empty()) { err = "match.txt: need file= or prefix=/suffix="; return false; }
+        o.matchQian = (int)prefix.size();
+        o.matchHou = (int)suffix.size();
+        if (o.matchQian + o.matchHou == 0 || o.matchQian + o.matchHou > 34) { err = "match.txt: prefix+suffix length invalid"; return false; }
+        o.matchPatterns.push_back(prefix + suffix);
+    }
+    if (o.matchPatterns.size() > 255) { err = "too many match patterns"; return false; }
+    return true;
+}
+
 static bool initGpu(Gpu& g, const Options& o, int devIndex) {
     auto devs = oclGetGPUDevices();
     if (devs.empty()) { fprintf(stderr,"no OpenCL GPU devices found\n"); return false; }
@@ -368,7 +492,8 @@ static bool initGpu(Gpu& g, const Options& o, int devIndex) {
     g.kInit  = g_ocl.clCreateKernel(g.program,"profanity_init",&err);   check(err,"profanity_init");
     g.kInv   = g_ocl.clCreateKernel(g.program,"profanity_inverse",&err);check(err,"profanity_inverse");
     g.kIter  = g_ocl.clCreateKernel(g.program,"profanity_iterate",&err);check(err,"profanity_iterate");
-    const char* scoreName = (o.mode=="lianhao") ? "tron_score_lianhao"
+    const char* scoreName = o.combo ? "tron_score_combo"
+                          : (o.mode=="lianhao") ? "tron_score_lianhao"
                           : (o.mode=="shunzi")  ? "tron_score_shunzi"
                           : "tron_score_match";
     g.kScore = g_ocl.clCreateKernel(g.program,scoreName,&err);          check(err,scoreName);
@@ -393,8 +518,29 @@ static bool initGpu(Gpu& g, const Options& o, int devIndex) {
     g.seed.x=g.seedU.w[0]; g.seed.y=g.seedU.w[1]; g.seed.z=g.seedU.w[2]; g.seed.w=g.seedU.w[3];
     printf("random 256-bit base key generated with Windows CSPRNG (not printed, not stored)\n");
 
-    // patterns for match mode
-    if (o.mode == "match") {
+    if (o.combo) {
+        std::vector<uint8_t> pats;
+        for (auto& s : o.matchPatterns) {
+            for (int i=0;i<o.matchQian;i++) pats.push_back((uint8_t)s[i]);
+            for (int i=0;i<o.matchHou;i++) pats.push_back((uint8_t)s[s.size()-o.matchHou+i]);
+        }
+        g.memPats = g_ocl.clCreateBuffer(g.ctx, CL_MEM_READ_ONLY|CL_MEM_COPY_HOST_PTR,
+            pats.size()?pats.size():1, pats.empty()?nullptr:pats.data(), &err); check(err,"combo pattern buffer");
+        cl_uchar lianhou = (cl_uchar)o.hou;
+        cl_uchar seqhou  = (cl_uchar)o.alsoSeq;
+        cl_uchar listNum = (cl_uchar)o.matchPatterns.size();
+        cl_uchar mq = (cl_uchar)o.matchQian, mh = (cl_uchar)o.matchHou;
+        cl_uint rb0 = 0;
+        check(g_ocl.clSetKernelArg(g.kScore,0,sizeof(cl_mem),&g.memInverse),"arg");
+        check(g_ocl.clSetKernelArg(g.kScore,1,sizeof(cl_mem),&g.memResult),"arg");
+        check(g_ocl.clSetKernelArg(g.kScore,2,sizeof(cl_uchar),&lianhou),"arg");
+        check(g_ocl.clSetKernelArg(g.kScore,3,sizeof(cl_uchar),&seqhou),"arg");
+        check(g_ocl.clSetKernelArg(g.kScore,4,sizeof(cl_mem),&g.memPats),"arg");
+        check(g_ocl.clSetKernelArg(g.kScore,5,sizeof(cl_uchar),&listNum),"arg");
+        check(g_ocl.clSetKernelArg(g.kScore,6,sizeof(cl_uchar),&mq),"arg");
+        check(g_ocl.clSetKernelArg(g.kScore,7,sizeof(cl_uchar),&mh),"arg");
+        check(g_ocl.clSetKernelArg(g.kScore,8,sizeof(cl_uint),&rb0),"arg");
+    } else if (o.mode == "match") {
         g.matchMode = true;
         std::vector<uint8_t> pats;
         pats.reserve(o.patterns.size()*64);
@@ -495,7 +641,29 @@ static bool hostPatternCheck(const Options& o, const std::string& addr) {
 int main(int argc, char** argv) {
     SetConsoleCtrlHandler(ctrlHandler, TRUE);
     Options o;
-    if (!parseArgs(argc, argv, o)) { usage(argv[0]); return 1; }
+    std::string configPath;
+    if (argc == 1) {
+        std::string def = exeDir() + "\\tron-vanity.ini";
+        if (fileExistsU8(def)) configPath = def;
+        else { usage(argv[0]); return 1; }
+    } else {
+        if (!parseArgs(argc, argv, o)) { usage(argv[0]); return 1; }
+        if (!o.configPath.empty()) configPath = resolvePath(o.configPath);
+    }
+    if (!configPath.empty()) {
+        std::string err;
+        if (!loadMainConfig(configPath, o, err)) { fprintf(stderr, "config error: %s\n", err.c_str()); return 1; }
+        std::string mcfg = exeDir() + "\\match.txt";
+        if (fileExistsU8(mcfg)) {
+            if (!loadMatchConfig(mcfg, o, err)) { fprintf(stderr, "match config error: %s\n", err.c_str()); return 1; }
+        }
+        if (o.hou <= 0 && o.alsoSeq <= 0 && o.matchPatterns.empty()) {
+            fprintf(stderr, "config: no enabled target (set lianhao_hou / shunzi_hou, or create match.txt)\n");
+            return 1;
+        }
+        o.combo = true;
+        o.mode = "lianhao";
+    }
     if (!oclLoad()) { fprintf(stderr,"OpenCL load failed: %s\n", g_ocl.err.c_str()); return 1; }
     if (o.listOnly || o.device < 0) {
         auto devs = oclGetGPUDevices();
@@ -511,10 +679,15 @@ int main(int argc, char** argv) {
     printf("tron-vanity - clean TRON vanity generator (no network code)\n");
     printU(("结果目录: " + outDir + "\n").c_str());
     if (o.outputExplicit) printU(("结果文件: " + singleOut + "\n").c_str());
-    printU("保存规则: 连号按实际位数分类，如 6A数字地址.txt / 7A字母地址.txt；连号模式同时检测同长度顺子（N位顺子地址.txt）；高仿为 高仿地址.txt；自定义为 自定义地址.txt\n");
-    printf("mode=%s", o.mode.c_str());
-    if (o.mode=="lianhao"||o.mode=="shunzi") printf(" hou=%d", o.hou);
-    else printf(" qian=%d hou=%d patterns=%zu", o.qian, o.hou, o.patterns.size());
+    printU("保存规则: 连号按实际位数分类，如 6A数字地址.txt / 7A字母地址.txt；顺子按实际位数（N位顺子地址.txt）；高仿为 高仿地址.txt；自定义为 自定义地址.txt；同一密钥可同时写入多个分类文件\n");
+    if (o.combo) {
+        printf("mode=combo lianhao_hou=%d shunzi_hou=%d match_patterns=%zu", o.hou, o.alsoSeq, o.matchPatterns.size());
+        if (!o.matchFile.empty()) printf(" match_file=%s", o.matchFile.c_str());
+    } else {
+        printf("mode=%s", o.mode.c_str());
+        if (o.mode=="lianhao"||o.mode=="shunzi") printf(" hou=%d", o.hou);
+        else printf(" qian=%d hou=%d patterns=%zu", o.qian, o.hou, o.patterns.size());
+    }
     printf(" size=%d device=%d\n", o.inverseSize*o.inverseMultiple, o.device);
 
     Gpu g;
@@ -536,8 +709,9 @@ int main(int argc, char** argv) {
     SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED); // keep system awake while searching
     std::string runStart = nowString();
     std::string statusPath = outDir + "\\运行状态.txt";
-    std::string modeDesc = o.mode;
-    if (o.mode=="lianhao" || o.mode=="shunzi") modeDesc += " hou=" + std::to_string(o.hou);
+    std::string modeDesc;
+    if (o.combo) modeDesc = "combo lianhao=" + std::to_string(o.hou) + " shunzi=" + std::to_string(o.alsoSeq) + " match=" + std::to_string(o.matchPatterns.size());
+    else { modeDesc = o.mode; if (o.mode=="lianhao" || o.mode=="shunzi") modeDesc += " hou=" + std::to_string(o.hou); }
     auto tStatus = std::chrono::steady_clock::now();
     writeUtf8FileOverwrite(statusPath, "status=starting\nmode=" + modeDesc + "\nstart=" + runStart + "\n");
 
@@ -572,7 +746,8 @@ int main(int argc, char** argv) {
         const size_t* pls = ls ? &ls : nullptr;
         for (int rr = 0; rr < BATCH; ++rr) {
             cl_uint rb = (cl_uint)(rr * (int)RESULT_STRIDE);
-            check(g_ocl.clSetKernelArg(g.kScore, (o.mode=="match") ? 6 : 3, sizeof(cl_uint), &rb), "arg resultBase");
+            int rbIndex = o.combo ? 8 : ((o.mode=="match") ? 6 : 3);
+            check(g_ocl.clSetKernelArg(g.kScore, rbIndex, sizeof(cl_uint), &rb), "arg resultBase");
             size_t gs = invGlobal;
             err = g_ocl.clEnqueueNDRangeKernel(g.queue, g.kInv, 1, nullptr, &gs, pls, 0, nullptr, nullptr);
             check(err,"inverse kernel");
@@ -606,7 +781,27 @@ int main(int argc, char** argv) {
                     char b[160]; snprintf(b, sizeof(b), "\n[warn] found candidate but CPU verification failed (id=%u). skipped.\n", r.foundId); outMsg(b);
                     continue;
                 }
-                if (!hostPatternCheck(o, addr)) { outMsg("\n[warn] kernel hit does not match host pattern check, skipped: " + addr + "\n"); continue; }
+                std::vector<std::string> targetFiles;
+                if (o.combo) {
+                    int same = trailSameCount(addr);
+                    int seq  = trailSeqCount(addr);
+                    bool m = false;
+                    for (auto& pp : o.matchPatterns) {
+                        bool ok = true;
+                        for (int i=0;i<o.matchQian;i++){ char c=pp[i]; if (c!='?' && c!=addr[i]) { ok=false; break; } }
+                        if (ok) for (int i=0;i<o.matchHou;i++){ char c=pp[pp.size()-o.matchHou+i]; if (c!='?' && c!=addr[33-o.matchHou+1+i]) { ok=false; break; } }
+                        if (ok) { m = true; break; }
+                    }
+                    bool isLian = (o.hou>0 && same>=o.hou);
+                    bool isSeq  = (o.alsoSeq>0 && seq>=o.alsoSeq);
+                    if (!(isLian || isSeq || m)) { outMsg("\n[warn] kernel hit does not match any target, skipped: " + addr + "\n"); continue; }
+                    if (isLian) { char c=addr[33]; const char* cls=(c>='0'&&c<='9')?"数字":"字母"; targetFiles.push_back(std::to_string(same)+"A"+cls+"地址.txt"); }
+                    if (isSeq) targetFiles.push_back(std::to_string(seq)+"位顺子地址.txt");
+                    if (m) targetFiles.push_back(o.matchFile.empty() ? "自定义地址.txt" : "高仿地址.txt");
+                } else {
+                    if (!hostPatternCheck(o, addr)) { outMsg("\n[warn] kernel hit does not match host pattern check, skipped: " + addr + "\n"); continue; }
+                    targetFiles.push_back(categorizeFile(o, addr));
+                }
                 totalHits++;
                 std::string keyHex = tc::toHex(key,64);
                 std::string genTime = nowString();
@@ -617,15 +812,13 @@ int main(int argc, char** argv) {
                     fwrite(line.data(), 1, line.size(), out);
                     fflush(out);
                 } else {
-                    std::string fname = categorizeFile(o, addr);
-                    std::string fpath = outDir + "\\" + fname;
-                    if (!appendUtf8File(fpath, line)) {
-                        const char* tmpDir = getenv("TEMP");
-                        std::string fb = std::string(tmpDir ? tmpDir : ".") + "\\tron-vanity_found.txt";
-                        if (appendUtf8File(fb, line)) {
-                            outMsg("无法写入结果文件: " + fpath + "\n已自动改存到: " + fb + "\n");
-                        } else {
-                            outMsg("无法写入结果文件: " + fpath + "（临时目录也写入失败，本条只显示在控制台）\n");
+                    for (auto& fn : targetFiles) {
+                        std::string fpath = outDir + "\\" + fn;
+                        if (!appendUtf8File(fpath, line)) {
+                            const char* tmpDir = getenv("TEMP");
+                            std::string fb = std::string(tmpDir ? tmpDir : ".") + "\\tron-vanity_found.txt";
+                            if (appendUtf8File(fb, line)) outMsg("无法写入结果文件: " + fpath + "\n已自动改存到: " + fb + "\n");
+                            else outMsg("无法写入结果文件: " + fpath + "（临时目录也写入失败，本条只显示在控制台）\n");
                         }
                     }
                 }
