@@ -1,0 +1,667 @@
+// tron-vanity: clean OpenCL TRON vanity address generator
+//  - no network code at all
+//  - private key base comes from Windows CSPRNG (BCryptGenRandom), 256-bit
+//  - every found key is independently re-derived and verified on CPU before output
+#include <windows.h>
+#include "ocl.h"
+#include "crypto.h"
+#include <cstdio>
+#include <cstdarg>
+#include <cstring>
+#include <cstdlib>
+#include <cstdint>
+#include <string>
+#include <vector>
+#include <chrono>
+#include <atomic>
+#include <algorithm>
+#include <thread>
+#include <mutex>
+#include <condition_variable>
+#include <deque>
+
+#ifdef TRON_EMBED_KERNEL
+#include "kernel_embed.h"
+#endif
+
+static std::atomic<bool> g_stop(false);
+static BOOL WINAPI ctrlHandler(DWORD) { g_stop = true; return TRUE; }
+
+struct Options {
+    std::string mode = "lianhao";
+    int hou = 6;
+    int qian = 0;
+    std::string patternFile;
+    std::vector<std::string> patterns;
+    std::string prefix, suffix;
+    int device = 0;
+    int inverseSize = 255;
+    int inverseMultiple = 4096;
+    int localWork = 64;
+    std::string output;
+    bool outputExplicit = false;
+    long long maxHits = 0;
+    int batch = 16;
+    bool listOnly = false;
+};
+
+static void printfU(const char* fmt, ...);
+
+static void usage(const char* exe) {
+    printfU("tron-vanity - clean TRON (波场) GPU vanity address generator\n\n");
+    printfU("Usage:\n");
+    printfU("  %s --mode lianhao --hou 6                 # 尾号 6 位相同（6A，含更高连号）\n", exe);
+    printfU("  %s --mode shunzi  --hou 6                 # 尾号 6 位顺子（Base58 序号连续）\n", exe);
+    printfU("  %s --mode match --file list.txt --qian 3 --hou 4   # 仿首3尾4（'?'为通配）\n", exe);
+    printfU("  %s --mode match --prefix TABC --suffix XYZ  # 直接给前后缀（'?'通配）\n", exe);
+    printfU("\nOptions:\n");
+    printfU("  --device N           GPU index (default 0)\n");
+    printfU("  --inverse-size N     kernel inverse batch (default 255)\n");
+    printfU("  --inverse-multiple N points = inverse-size * N (default 4096)\n");
+    printfU("  --local N            local work size (default 64)\n");
+    printfU("  --output FILE        write ALL hits to one file (default: auto-categorized files)\n");
+    printfU("  --max-hits N         stop after N hits (0 = unlimited)\n");
+    printfU("  --batch N            rounds queued per host sync (default 16)\n");
+    printfU("  --list               list GPU devices and exit\n");
+    printfU("  --help\n\n");
+    printfU("Security: this program has NO network code; private keys are generated from\n");
+    printfU("Windows CSPRNG and every hit is verified on CPU before being written out.\n");
+}
+
+static bool parseArgs(int argc, char** argv, Options& o) {
+    for (int i=1;i<argc;i++) {
+        std::string a = argv[i];
+        auto need = [&](const char* name) -> const char* {
+            if (i+1 >= argc) { fprintf(stderr,"missing value for %s\n", name); exit(1); }
+            return argv[++i];
+        };
+        if (a=="--help" || a=="-h") { usage(argv[0]); exit(0); }
+        else if (a=="--list") o.listOnly = true;
+        else if (a=="--mode") o.mode = need("--mode");
+        else if (a=="--hou") o.hou = atoi(need("--hou"));
+        else if (a=="--qian") o.qian = atoi(need("--qian"));
+        else if (a=="--file") o.patternFile = need("--file");
+        else if (a=="--prefix") o.prefix = need("--prefix");
+        else if (a=="--suffix") o.suffix = need("--suffix");
+        else if (a=="--device") o.device = atoi(need("--device"));
+        else if (a=="--inverse-size") o.inverseSize = atoi(need("--inverse-size"));
+        else if (a=="--inverse-multiple") o.inverseMultiple = atoi(need("--inverse-multiple"));
+        else if (a=="--local") o.localWork = atoi(need("--local"));
+        else if (a=="--output") { o.output = need("--output"); o.outputExplicit = true; }
+        else if (a=="--max-hits") o.maxHits = atoll(need("--max-hits"));
+        else if (a=="--batch") o.batch = atoi(need("--batch"));
+        else { fprintf(stderr,"unknown argument: %s\n", a.c_str()); return false; }
+    }
+    if (o.mode != "lianhao" && o.mode != "shunzi" && o.mode != "match") {
+        fprintf(stderr,"bad --mode (lianhao|shunzi|match)\n"); return false;
+    }
+    if (o.hou < 1 || o.hou > 30) { fprintf(stderr,"bad --hou\n"); return false; }
+    if (o.inverseSize < 2 || o.inverseSize > 1024) { fprintf(stderr,"bad --inverse-size\n"); return false; }
+    if (o.inverseMultiple < 1 || o.inverseMultiple > 65536) { fprintf(stderr,"bad --inverse-multiple\n"); return false; }
+    if (o.batch < 1 || o.batch > 64) { fprintf(stderr,"bad --batch (1-64)\n"); return false; }
+    if (o.mode == "match") {
+        if (!o.prefix.empty() || !o.suffix.empty()) {
+            o.patterns.push_back(o.prefix + o.suffix);
+            o.qian = (int)o.prefix.size();
+            o.hou = (int)o.suffix.size();
+            if (o.qian + o.hou == 0) { fprintf(stderr,"empty prefix/suffix\n"); return false; }
+        } else if (!o.patternFile.empty()) {
+            FILE* f = fopen(o.patternFile.c_str(), "rb");
+            if (!f) { fprintf(stderr,"cannot open pattern file: %s\n", o.patternFile.c_str()); return false; }
+            char line[512];
+            while (fgets(line, sizeof(line), f)) {
+                std::string s(line);
+                while (!s.empty() && (s.back()=='\r'||s.back()=='\n'||s.back()==' '||s.back()=='\t')) s.pop_back();
+                while (!s.empty() && (s.front()==' '||s.front()=='\t')) s.erase(s.begin());
+                if (!s.empty()) o.patterns.push_back(s);
+            }
+            fclose(f);
+            if (o.patterns.empty()) { fprintf(stderr,"pattern file is empty\n"); return false; }
+            if (o.qian < 0 || o.hou < 1 || o.qian + o.hou > 34) { fprintf(stderr,"bad --qian/--hou\n"); return false; }
+            for (auto& p : o.patterns) {
+                if ((int)p.size() < o.qian + o.hou) { fprintf(stderr,"pattern too short: %s\n", p.c_str()); return false; }
+                if (o.qian + o.hou > (int)p.size()) { fprintf(stderr,"pattern too short: %s\n", p.c_str()); return false; }
+            }
+        } else { fprintf(stderr,"match mode needs --file or --prefix/--suffix\n"); return false; }
+        if (o.patterns.size() > 255) { fprintf(stderr,"too many patterns (max 255)\n"); return false; }
+    }
+    return true;
+}
+
+// ------------------------------------------------------------------
+struct Gpu {
+    cl_device_id dev = nullptr;
+    cl_context ctx = nullptr;
+    cl_command_queue queue = nullptr;
+    cl_program program = nullptr;
+    cl_kernel kInit = nullptr, kInv = nullptr, kIter = nullptr, kScore = nullptr;
+    cl_mem memPrecomp = nullptr, memDelta = nullptr, memInverse = nullptr, memLambda = nullptr, memResult = nullptr, memPats = nullptr;
+    size_t size = 0;
+    cl_ulong4 seed{};
+    U256 seedU{};
+    uint64_t round = 0;
+    bool matchMode = false;
+};
+
+struct ResultEntry { cl_uint found; cl_uint foundId; cl_uchar hash[20]; };
+
+static void die(const char* msg, cl_int err = 0) {
+    if (err) fprintf(stderr, "ERROR: %s (%s)\n", msg, oclErr(err).c_str());
+    else fprintf(stderr, "ERROR: %s\n", msg);
+    exit(1);
+}
+static void check(cl_int err, const char* msg) { if (err != CL_SUCCESS) die(msg, err); }
+
+static std::string readKernelSource() {
+#ifdef TRON_EMBED_KERNEL
+    return std::string(TRON_KERNEL_SRC);
+#else
+    const char* cands[] = {"kernel/tron.cl", "../kernel/tron.cl", "tron.cl"};
+    for (auto c : cands) {
+        FILE* f = fopen(c, "rb");
+        if (f) { fseek(f,0,SEEK_END); long n=ftell(f); fseek(f,0,SEEK_SET); std::string s(n,0); fread(&s[0],1,n,f); fclose(f); return s; }
+    }
+    die("cannot find kernel/tron.cl");
+    return "";
+#endif
+}
+
+static std::wstring utf8ToWide(const std::string& s);
+static std::string wideToUtf8(const std::wstring& w) {
+    if (w.empty()) return "";
+    int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), nullptr, 0, nullptr, nullptr);
+    std::string s(n > 0 ? n : 0, '\0');
+    if (n > 0) WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), &s[0], n, nullptr, nullptr);
+    return s;
+}
+// Use the wide API: GetModuleFileNameA returns ANSI(GBK) bytes on Chinese Windows,
+// which must NOT be treated as UTF-8. Wide API + explicit UTF-8 conversion is safe.
+static std::string exeDir() {
+    wchar_t buf[32768] = {0};
+    DWORD n = GetModuleFileNameW(nullptr, buf, (DWORD)(sizeof(buf)/sizeof(buf[0])));
+    if (n == 0) return ".";
+    std::wstring w(buf, n);
+    size_t p = w.find_last_of(L"\\/");
+    if (p != std::wstring::npos) w = w.substr(0, p);
+    std::string s = wideToUtf8(w);
+    return s.empty() ? "." : s;
+}
+static bool isAbsPath(const std::string& p) {
+    if (p.size() >= 2 && p[1] == ':') return true;
+    if (!p.empty() && (p[0] == '\\' || p[0] == '/')) return true;
+    return false;
+}
+static std::string resolvePath(const std::string& p) {
+    if (isAbsPath(p)) return p;
+    return exeDir() + "\\" + p;
+}
+
+
+
+static const char* B58A = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+static int b58Index(char c) { const char* p = strchr(B58A, c); return p ? (int)(p - B58A) : -1; }
+static int trailSameCount(const std::string& a) {
+    char c = a[33]; int n = 1;
+    for (int i = 32; i >= 0 && n < 33; --i) { if (a[i] == c) n++; else break; }
+    return n;
+}
+static int trailSeqCount(const std::string& a) {
+    int last = b58Index(a[33]);
+    if (last < 0) return 1;
+    int n = 1;
+    for (int i = 1; i < 34; ++i) { if (b58Index(a[33 - i]) == last - i) n++; else break; }
+    return n;
+}
+static std::string categorizeFile(const Options& o, const std::string& addr) {
+    if (o.mode == "lianhao") {
+        int n = trailSameCount(addr);
+        char c = addr[33];
+        const char* cls = (c >= '0' && c <= '9') ? "数字" : "字母";
+        return std::to_string(n) + "A" + cls + "地址.txt";
+    }
+    if (o.mode == "shunzi") {
+        int n = trailSeqCount(addr);
+        return std::to_string(n) + "位顺子地址.txt";
+    }
+    if (!o.patternFile.empty()) return "高仿地址.txt";
+    return "自定义地址.txt";
+}
+static std::wstring utf8ToWide(const std::string& s) {
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, nullptr, 0);
+    std::wstring w(n > 0 ? n : 1, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, &w[0], n);
+    return w;
+}
+static bool appendUtf8File(const std::string& path, const std::string& line) {
+    std::wstring wp = utf8ToWide(path);
+    HANDLE h = CreateFileW(wp.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ, nullptr,
+                           OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    DWORD written = 0;
+    BOOL ok = WriteFile(h, line.data(), (DWORD)line.size(), &written, nullptr);
+    CloseHandle(h);
+    return ok && written == (DWORD)line.size();
+}
+static std::string nowString() {
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    char buf[64];
+    snprintf(buf, sizeof(buf), "%04d-%02d-%02d %02d:%02d:%02d",
+             (int)st.wYear, (int)st.wMonth, (int)st.wDay,
+             (int)st.wHour, (int)st.wMinute, (int)st.wSecond);
+    return std::string(buf);
+}
+static void printU(const char* s) {
+    HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
+    DWORD mode = 0;
+    if (h && h != INVALID_HANDLE_VALUE && GetConsoleMode(h, &mode)) {
+        std::wstring w = utf8ToWide(s);
+        DWORD written = 0;
+        WriteConsoleW(h, w.c_str(), (DWORD)(w.size() - 1), &written, nullptr);
+        return;
+    }
+    fputs(s, stdout);
+    fflush(stdout);
+}
+static void printfU(const char* fmt, ...) {
+    char buf[4096];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    printU(buf);
+}
+
+// ---------- asynchronous console output ----------
+// The GPU loop must never block on console I/O: if the user selects text in the
+// console (QuickEdit) or the output pipe stalls, a blocking printf() would freeze
+// the whole search. A dedicated printer thread absorbs that stall; the search
+// keeps running and the latest progress line is always overwritten.
+static std::mutex g_outMu;
+static std::condition_variable g_outCv;
+static std::deque<std::string> g_outMsgs;
+static std::string g_outProgress;
+static bool g_outStop = false;
+static std::thread g_outThread;
+
+static void outWorker() {
+    for (;;) {
+        std::string s;
+        bool quit = false;
+        {
+            std::unique_lock<std::mutex> lk(g_outMu);
+            g_outCv.wait(lk, []{ return g_outStop || !g_outMsgs.empty() || !g_outProgress.empty(); });
+            if (!g_outMsgs.empty()) { s = std::move(g_outMsgs.front()); g_outMsgs.pop_front(); }
+            else if (!g_outProgress.empty()) { s = std::move(g_outProgress); g_outProgress.clear(); }
+            else if (g_outStop) quit = true;
+        }
+        if (quit) return;
+        if (!s.empty()) printU(s.c_str());
+    }
+}
+static void outStart() {
+    { std::lock_guard<std::mutex> lk(g_outMu); g_outStop = false; }
+    g_outThread = std::thread(outWorker);
+}
+static void outMsg(const std::string& s) {
+    { std::lock_guard<std::mutex> lk(g_outMu); if (g_outMsgs.size() < 512) g_outMsgs.push_back(s); }
+    g_outCv.notify_one();
+}
+static void outProgress(const std::string& s) {
+    { std::lock_guard<std::mutex> lk(g_outMu); g_outProgress = s; }
+    g_outCv.notify_one();
+}
+static void outStop() {
+    { std::lock_guard<std::mutex> lk(g_outMu); g_outStop = true; }
+    g_outCv.notify_all();
+    // Detach: if the console is blocked, joining here would hang the process.
+    if (g_outThread.joinable()) g_outThread.detach();
+}
+static bool writeUtf8FileOverwrite(const std::string& path, const std::string& content) {
+    std::wstring wp = utf8ToWide(path);
+    HANDLE h = CreateFileW(wp.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+                           CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    DWORD written = 0;
+    BOOL ok = WriteFile(h, content.data(), (DWORD)content.size(), &written, nullptr);
+    CloseHandle(h);
+    return ok && written == (DWORD)content.size();
+}
+
+static bool initGpu(Gpu& g, const Options& o, int devIndex) {
+    auto devs = oclGetGPUDevices();
+    if (devs.empty()) { fprintf(stderr,"no OpenCL GPU devices found\n"); return false; }
+    if (devIndex < 0 || devIndex >= (int)devs.size()) { fprintf(stderr,"bad --device (have %zu)\n", devs.size()); return false; }
+    g.dev = devs[devIndex];
+    printf("GPU: %s | %s | %s | CUs=%u\n",
+        oclInfoString(g.dev, CL_DEVICE_NAME).c_str(),
+        oclInfoString(g.dev, CL_DEVICE_VENDOR).c_str(),
+        oclInfoString(g.dev, CL_DEVICE_VERSION).c_str(),
+        oclInfoUInt(g.dev, CL_DEVICE_MAX_COMPUTE_UNITS));
+
+    cl_int err = 0;
+    g.ctx = g_ocl.clCreateContext(nullptr,1,&g.dev,nullptr,nullptr,&err);
+    check(err,"clCreateContext");
+    g.queue = g_ocl.clCreateCommandQueue(g.ctx,g.dev,0,&err);
+    check(err,"clCreateCommandQueue");
+
+    std::string src = readKernelSource();
+    const char* p = src.c_str();
+    size_t len = src.size();
+    g.program = g_ocl.clCreateProgramWithSource(g.ctx,1,&p,&len,&err);
+    check(err,"clCreateProgramWithSource");
+    char opts[256];
+    snprintf(opts,sizeof(opts),"-D PROFANITY_INVERSE_SIZE=%d -D PROFANITY_MAX_SCORE=%d",
+             o.inverseSize, 63);
+    err = g_ocl.clBuildProgram(g.program,1,&g.dev,opts,nullptr,nullptr);
+    if (err != CL_SUCCESS) {
+        size_t n=0;
+        g_ocl.clGetProgramBuildInfo(g.program,g.dev,CL_PROGRAM_BUILD_LOG,0,nullptr,&n);
+        std::vector<char> log(n?n:1);
+        g_ocl.clGetProgramBuildInfo(g.program,g.dev,CL_PROGRAM_BUILD_LOG,n,log.data(),&n);
+        fprintf(stderr,"kernel build failed:\n%s\n", log.data());
+        return false;
+    }
+    g.kInit  = g_ocl.clCreateKernel(g.program,"profanity_init",&err);   check(err,"profanity_init");
+    g.kInv   = g_ocl.clCreateKernel(g.program,"profanity_inverse",&err);check(err,"profanity_inverse");
+    g.kIter  = g_ocl.clCreateKernel(g.program,"profanity_iterate",&err);check(err,"profanity_iterate");
+    const char* scoreName = (o.mode=="lianhao") ? "tron_score_lianhao"
+                          : (o.mode=="shunzi")  ? "tron_score_shunzi"
+                          : "tron_score_match";
+    g.kScore = g_ocl.clCreateKernel(g.program,scoreName,&err);          check(err,scoreName);
+
+    g.size = (size_t)o.inverseSize * (size_t)o.inverseMultiple;
+    if (g.size % (size_t)o.inverseSize != 0) { fprintf(stderr,"size error\n"); return false; }
+    // precomp
+    if (!tc::buildPrecomp((exeDir() + "\\precomp.bin").c_str())) { fprintf(stderr,"precomp build failed\n"); return false; }
+    g.memPrecomp = g_ocl.clCreateBuffer(g.ctx, CL_MEM_READ_ONLY|CL_MEM_COPY_HOST_PTR,
+        tc::PRECOMP_COUNT*sizeof(tc::PrecompPoint), tc::g_precomp.data(), &err); check(err,"precomp buffer");
+    size_t bufBytes = g.size * 64;
+    g.memDelta   = g_ocl.clCreateBuffer(g.ctx, CL_MEM_READ_WRITE, bufBytes, nullptr, &err); check(err,"delta buffer");
+    g.memInverse = g_ocl.clCreateBuffer(g.ctx, CL_MEM_READ_WRITE, bufBytes, nullptr, &err); check(err,"inverse buffer");
+    g.memLambda  = g_ocl.clCreateBuffer(g.ctx, CL_MEM_READ_WRITE, bufBytes, nullptr, &err); check(err,"lambda buffer");
+    g.memResult  = g_ocl.clCreateBuffer(g.ctx, CL_MEM_READ_WRITE, sizeof(ResultEntry)*64*(size_t)o.batch, nullptr, &err); check(err,"result buffer");
+
+    // seed
+    uint8_t rnd[32];
+    if (!tc::secureRandom32(rnd)) { fprintf(stderr,"BCryptGenRandom failed\n"); return false; }
+    U256 raw; for (int i=0;i<4;i++){ raw.w[i]=0; for (int j=0;j<8;j++) raw.w[i] |= (uint64_t)rnd[i*8+j] << (j*8); }
+    g.seedU = tc::reduceModN(raw);
+    g.seed.x=g.seedU.w[0]; g.seed.y=g.seedU.w[1]; g.seed.z=g.seedU.w[2]; g.seed.w=g.seedU.w[3];
+    printf("random 256-bit base key generated with Windows CSPRNG (not printed, not stored)\n");
+
+    // patterns for match mode
+    if (o.mode == "match") {
+        g.matchMode = true;
+        std::vector<uint8_t> pats;
+        pats.reserve(o.patterns.size()*64);
+        for (auto& s : o.patterns) {
+            for (int i=0;i<o.qian;i++) pats.push_back((uint8_t)s[i]);
+            for (int i=0;i<o.hou;i++) pats.push_back((uint8_t)s[s.size()-o.hou+i]);
+        }
+        g.memPats = g_ocl.clCreateBuffer(g.ctx, CL_MEM_READ_ONLY|CL_MEM_COPY_HOST_PTR,
+            pats.size()?pats.size():1, pats.empty()?nullptr:pats.data(), &err); check(err,"pattern buffer");
+        cl_uchar listNum = (cl_uchar)o.patterns.size(), qian=(cl_uchar)o.qian, hou=(cl_uchar)o.hou;
+        cl_uint rb0=0;
+        check(g_ocl.clSetKernelArg(g.kScore,0,sizeof(cl_mem),&g.memInverse),"arg");
+        check(g_ocl.clSetKernelArg(g.kScore,1,sizeof(cl_mem),&g.memResult),"arg");
+        check(g_ocl.clSetKernelArg(g.kScore,2,sizeof(cl_mem),&g.memPats),"arg");
+        check(g_ocl.clSetKernelArg(g.kScore,3,sizeof(cl_uchar),&listNum),"arg");
+        check(g_ocl.clSetKernelArg(g.kScore,4,sizeof(cl_uchar),&qian),"arg");
+        check(g_ocl.clSetKernelArg(g.kScore,5,sizeof(cl_uchar),&hou),"arg");
+        check(g_ocl.clSetKernelArg(g.kScore,6,sizeof(cl_uint),&rb0),"arg");
+    } else {
+        cl_uchar hou = (cl_uchar)o.hou;
+        cl_uint rb0=0;
+        check(g_ocl.clSetKernelArg(g.kScore,0,sizeof(cl_mem),&g.memInverse),"arg");
+        check(g_ocl.clSetKernelArg(g.kScore,1,sizeof(cl_mem),&g.memResult),"arg");
+        check(g_ocl.clSetKernelArg(g.kScore,2,sizeof(cl_uchar),&hou),"arg");
+        check(g_ocl.clSetKernelArg(g.kScore,3,sizeof(cl_uint),&rb0),"arg");
+    }
+
+    // static kernel args
+    check(g_ocl.clSetKernelArg(g.kInit,0,sizeof(cl_mem),&g.memPrecomp),"arg");
+    check(g_ocl.clSetKernelArg(g.kInit,1,sizeof(cl_mem),&g.memDelta),"arg");
+    check(g_ocl.clSetKernelArg(g.kInit,2,sizeof(cl_mem),&g.memLambda),"arg");
+    check(g_ocl.clSetKernelArg(g.kInit,3,sizeof(cl_mem),&g.memResult),"arg");
+    cl_ulong4 seed = g.seed;
+    check(g_ocl.clSetKernelArg(g.kInit,4,sizeof(cl_ulong4),&seed),"arg");
+    check(g_ocl.clSetKernelArg(g.kInv,0,sizeof(cl_mem),&g.memDelta),"arg");
+    check(g_ocl.clSetKernelArg(g.kInv,1,sizeof(cl_mem),&g.memInverse),"arg");
+    check(g_ocl.clSetKernelArg(g.kIter,0,sizeof(cl_mem),&g.memDelta),"arg");
+    check(g_ocl.clSetKernelArg(g.kIter,1,sizeof(cl_mem),&g.memInverse),"arg");
+    check(g_ocl.clSetKernelArg(g.kIter,2,sizeof(cl_mem),&g.memLambda),"arg");
+    return true;
+}
+
+// ---- helpers for key accounting ----
+static U256 keyFromSeed(const U256& seed, uint64_t round, uint64_t foundId) {
+    // The kernel's point h_init is seed+id*2^192, then profanity_init adds G and the
+    // first profanity_iterate hashes the point for seed+id*2^192+2G; each round adds G.
+    // So the hashed scalar is seed + round + 2 + foundId*2^192.
+    U256 k = seed;
+    unsigned __int128 t = (unsigned __int128)k.w[0] + round + 2;
+    k.w[0] = (uint64_t)t; uint64_t c = (uint64_t)(t>>64);
+    for (int i=1;i<4;i++){ t = (unsigned __int128)k.w[i] + c; k.w[i]=(uint64_t)t; c=(uint64_t)(t>>64); }
+    t = (unsigned __int128)k.w[3] + foundId;
+    k.w[3] = (uint64_t)t; // overflow at bit 256 is astronomically unlikely; reduceModN later
+    return tc::reduceModN(k);
+}
+static U256 addSmallSigned(U256 k, long long d) {
+    if (d >= 0) {
+        unsigned __int128 t = (unsigned __int128)k.w[0] + (uint64_t)d;
+        k.w[0] = (uint64_t)t; uint64_t c = (uint64_t)(t >> 64);
+        for (int i=1;i<4 && c;i++){ t = (unsigned __int128)k.w[i] + c; k.w[i]=(uint64_t)t; c=(uint64_t)(t>>64); }
+    } else {
+        uint64_t borrow = (uint64_t)(-d);
+        unsigned __int128 t = (unsigned __int128)k.w[0] - borrow;
+        k.w[0] = (uint64_t)t; uint64_t b = (uint64_t)((t >> 64) & 1);
+        for (int i=1;i<4 && b;i++){ t = (unsigned __int128)k.w[i] - 1; k.w[i]=(uint64_t)t; b=(uint64_t)((t>>64)&1); }
+    }
+    return k;
+}
+static bool hostPatternCheck(const Options& o, const std::string& addr) {
+    const char* B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+    auto idx = [&](char c)->int { const char* p = strchr(B58,c); return p? (int)(p-B58):-1; };
+    if (o.mode=="lianhao") {
+        char c = addr[33]; int n=1;
+        for (int i=32;i>=0 && n<o.hou;i--){ if (addr[i]==c) n++; else break; }
+        return n>=o.hou;
+    }
+    if (o.mode=="shunzi") {
+        int last = idx(addr[33]);
+        if (last < o.hou-1) return false;
+        for (int i=1;i<o.hou;i++) if (idx(addr[33-i]) != last-i) return false;
+        return true;
+    }
+    for (auto& p : o.patterns) {
+        bool ok = true;
+        for (int i=0;i<o.qian;i++){ if (p[i]!='?' && p[i]!=addr[i]) { ok=false; break; } }
+        if (ok) for (int i=0;i<o.hou;i++){ char c=p[p.size()-o.hou+i]; if (c!='?' && c!=addr[33-o.hou+1+i]) { ok=false; break; } }
+        if (ok) return true;
+    }
+    return false;
+}
+
+int main(int argc, char** argv) {
+    SetConsoleCtrlHandler(ctrlHandler, TRUE);
+    Options o;
+    if (!parseArgs(argc, argv, o)) { usage(argv[0]); return 1; }
+    if (!oclLoad()) { fprintf(stderr,"OpenCL load failed: %s\n", g_ocl.err.c_str()); return 1; }
+    if (o.listOnly || o.device < 0) {
+        auto devs = oclGetGPUDevices();
+        for (size_t i=0;i<devs.size();i++) printf("[%zu] %s | %s | %s\n", i,
+            oclInfoString(devs[i],CL_DEVICE_NAME).c_str(),
+            oclInfoString(devs[i],CL_DEVICE_VENDOR).c_str(),
+            oclInfoString(devs[i],CL_DEVICE_VERSION).c_str());
+        return 0;
+    }
+    std::string outDir = exeDir();
+    std::string precompPath = outDir + "\\precomp.bin";
+    std::string singleOut = o.outputExplicit ? resolvePath(o.output) : "";
+    printf("tron-vanity - clean TRON vanity generator (no network code)\n");
+    printU(("结果目录: " + outDir + "\n").c_str());
+    if (o.outputExplicit) printU(("结果文件: " + singleOut + "\n").c_str());
+    printU("保存规则: 连号按实际位数分类，如 6A数字地址.txt / 7A字母地址.txt；顺子为 N位顺子地址.txt；高仿为 高仿地址.txt；自定义为 自定义地址.txt\n");
+    printf("mode=%s", o.mode.c_str());
+    if (o.mode=="lianhao"||o.mode=="shunzi") printf(" hou=%d", o.hou);
+    else printf(" qian=%d hou=%d patterns=%zu", o.qian, o.hou, o.patterns.size());
+    printf(" size=%d device=%d\n", o.inverseSize*o.inverseMultiple, o.device);
+
+    Gpu g;
+    if (!initGpu(g,o,o.device)) return 1;
+
+    const size_t globalSize = g.size;
+    size_t local = (size_t)o.localWork;
+    cl_int err = 0;
+    // initialize all points
+    {
+        size_t gs = globalSize, ls = local;
+        const size_t* pls = ls? &ls : nullptr;
+        err = g_ocl.clEnqueueNDRangeKernel(g.queue,g.kInit,1,nullptr,&gs,pls,0,nullptr,nullptr);
+        check(err,"init kernel");
+        check(g_ocl.clFinish(g.queue),"finish init");
+    }
+    printf("initialized %zu points, starting search...\n", globalSize);
+    outStart();
+    SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED); // keep system awake while searching
+    std::string runStart = nowString();
+    std::string statusPath = outDir + "\\运行状态.txt";
+    std::string modeDesc = o.mode;
+    if (o.mode=="lianhao" || o.mode=="shunzi") modeDesc += " hou=" + std::to_string(o.hou);
+    auto tStatus = std::chrono::steady_clock::now();
+    writeUtf8FileOverwrite(statusPath, "status=starting\nmode=" + modeDesc + "\nstart=" + runStart + "\n");
+
+    FILE* out = nullptr;
+    if (o.outputExplicit) {
+        out = fopen(singleOut.c_str(), "ab");
+        if (!out) {
+            printU(("无法写入结果文件: " + singleOut + "\n").c_str());
+            printfU("按回车键退出...");
+            fflush(stdout);
+            getchar();
+            return 1;
+        }
+    }
+
+    auto tStart = std::chrono::steady_clock::now();
+    auto tLast = tStart;
+    unsigned long long lastKeys = 0, totalKeys = 0;
+    long long totalHits = 0;
+    int keyOffset = 0; bool offsetKnown = false; (void)keyOffset;
+
+        const int BATCH = o.batch;
+    const size_t RESULT_STRIDE = 64;
+    std::vector<ResultEntry> results(RESULT_STRIDE * (size_t)BATCH);
+    while (!g_stop) {
+        const size_t resultElems = RESULT_STRIDE * (size_t)BATCH;
+        memset(results.data(), 0, sizeof(ResultEntry) * resultElems);
+        check(g_ocl.clEnqueueWriteBuffer(g.queue, g.memResult, 1, 0, sizeof(ResultEntry)*resultElems, results.data(), 0, nullptr, nullptr), "write result");
+        size_t invGlobal = g.size / (size_t)o.inverseSize;
+        size_t ls = local;
+        if (ls && (globalSize % ls != 0 || invGlobal % ls != 0)) ls = 0;
+        const size_t* pls = ls ? &ls : nullptr;
+        for (int rr = 0; rr < BATCH; ++rr) {
+            cl_uint rb = (cl_uint)(rr * (int)RESULT_STRIDE);
+            check(g_ocl.clSetKernelArg(g.kScore, (o.mode=="match") ? 6 : 3, sizeof(cl_uint), &rb), "arg resultBase");
+            size_t gs = invGlobal;
+            err = g_ocl.clEnqueueNDRangeKernel(g.queue, g.kInv, 1, nullptr, &gs, pls, 0, nullptr, nullptr);
+            check(err,"inverse kernel");
+            gs = globalSize;
+            err = g_ocl.clEnqueueNDRangeKernel(g.queue, g.kIter, 1, nullptr, &gs, pls, 0, nullptr, nullptr);
+            check(err,"iterate kernel");
+            err = g_ocl.clEnqueueNDRangeKernel(g.queue, g.kScore, 1, nullptr, &gs, pls, 0, nullptr, nullptr);
+            check(err,"score kernel");
+        }
+        check(g_ocl.clFinish(g.queue),"finish batch");
+        check(g_ocl.clEnqueueReadBuffer(g.queue, g.memResult, 1, 0, sizeof(ResultEntry)*resultElems, results.data(), 0, nullptr, nullptr), "read result");
+        for (int rr = 0; rr < BATCH; ++rr) {
+            const ResultEntry* base = &results[(size_t)rr * RESULT_STRIDE];
+            uint32_t foundCount = base[0].found;
+            if (foundCount > 63) foundCount = 63;
+            uint64_t thisRound = g.round + (uint64_t)rr;
+            for (uint32_t i = 0; i < foundCount; ++i) {
+                const ResultEntry& r = base[1 + i];
+                U256 key = keyFromSeed(g.seedU, thisRound, r.foundId);
+                std::string addr;
+                bool ok = false;
+                for (int d = -2; d <= 2 && !ok; d++) {
+                    U256 kk = addSmallSigned(key, d);
+                    std::string aa;
+                    if (tc::verifyKey(kk, r.hash, aa)) {
+                        ok = true; addr = aa; key = kk;
+                        if (!offsetKnown) { offsetKnown = true; keyOffset = d; if (d) { char b[128]; snprintf(b, sizeof(b), "\n[notice] key accounting offset = %+d (adjusted automatically)\n", d); outMsg(b); } }
+                    }
+                }
+                if (!ok) {
+                    char b[160]; snprintf(b, sizeof(b), "\n[warn] found candidate but CPU verification failed (id=%u). skipped.\n", r.foundId); outMsg(b);
+                    continue;
+                }
+                if (!hostPatternCheck(o, addr)) { outMsg("\n[warn] kernel hit does not match host pattern check, skipped: " + addr + "\n"); continue; }
+                totalHits++;
+                std::string keyHex = tc::toHex(key,64);
+                std::string genTime = nowString();
+                outMsg("\nHIT #" + std::to_string(totalHits) + "\n  时间:    " + genTime +
+                       "\n  Key:     " + keyHex + "\n  Address: " + addr + "\n");
+                std::string line = "Key: " + keyHex + "  Address: " + addr + "  生成时间: " + genTime + "\n";
+                if (out) {
+                    fwrite(line.data(), 1, line.size(), out);
+                    fflush(out);
+                } else {
+                    std::string fname = categorizeFile(o, addr);
+                    std::string fpath = outDir + "\\" + fname;
+                    if (!appendUtf8File(fpath, line)) {
+                        const char* tmpDir = getenv("TEMP");
+                        std::string fb = std::string(tmpDir ? tmpDir : ".") + "\\tron-vanity_found.txt";
+                        if (appendUtf8File(fb, line)) {
+                            outMsg("无法写入结果文件: " + fpath + "\n已自动改存到: " + fb + "\n");
+                        } else {
+                            outMsg("无法写入结果文件: " + fpath + "（临时目录也写入失败，本条只显示在控制台）\n");
+                        }
+                    }
+                }
+                if (o.maxHits > 0 && totalHits >= o.maxHits) { g_stop = true; break; }
+            }
+            if (g_stop) break;
+        }
+        g.round += (uint64_t)BATCH;
+        totalKeys += (unsigned long long)g.size * (unsigned long long)BATCH;
+        auto now = std::chrono::steady_clock::now();
+        double dt = std::chrono::duration<double>(now-tLast).count();
+        if (dt >= 1.0) {
+            double total = std::chrono::duration<double>(now-tStart).count();
+            double speed = (double)(totalKeys - lastKeys) / dt;
+            double avg = (double)totalKeys / total;
+            char pbuf[256];
+            snprintf(pbuf, sizeof(pbuf), "\rround=%llu  %.2f MH/s (avg %.2f)  hits=%lld   ",
+                     (unsigned long long)g.round, speed/1e6, avg/1e6, totalHits);
+            outProgress(pbuf);
+            tLast = now;
+            lastKeys = totalKeys;
+            if (std::chrono::duration<double>(now-tStatus).count() >= 5.0) {
+                char sbuf[512];
+                snprintf(sbuf, sizeof(sbuf),
+                         "status=running\nmode=%s\nstart=%s\nnow=%s\nround=%llu\nspeed=%.2f MH/s (avg %.2f)\nhits=%lld\n",
+                         modeDesc.c_str(), runStart.c_str(), nowString().c_str(),
+                         (unsigned long long)g.round, speed/1e6, avg/1e6, totalHits);
+                writeUtf8FileOverwrite(statusPath, sbuf);
+                tStatus = now;
+            }
+        }
+    }
+    if (out) fclose(out);
+    SetThreadExecutionState(ES_CONTINUOUS);
+    {
+        char sbuf[512];
+        snprintf(sbuf, sizeof(sbuf), "status=stopped\nmode=%s\nstart=%s\nnow=%s\nround=%llu\nhits=%lld\n",
+                 modeDesc.c_str(), runStart.c_str(), nowString().c_str(),
+                 (unsigned long long)g.round, totalHits);
+        writeUtf8FileOverwrite(statusPath, sbuf);
+    }
+    outMsg("\nstopped. round=" + std::to_string((unsigned long long)g.round) + " hits=" + std::to_string(totalHits) + "\n");
+    if (o.outputExplicit) outMsg("结果文件: " + singleOut + "\n");
+    else outMsg("结果目录: " + outDir + "\n");
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    outStop();
+    return 0;
+}

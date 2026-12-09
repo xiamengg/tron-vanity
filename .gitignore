@@ -1,0 +1,29 @@
+# Build outputs
+build/
+release/
+*.exe
+*.pdb
+*.ilk
+*.obj
+*.zip
+
+# Zig caches
+.zig-cache/
+zig-out/
+
+# Runtime state / generated results -- NEVER COMMIT THESE (contain private keys)
+precomp.bin
+*地址.txt
+found.txt
+运行状态.txt
+*.old*
+*.log
+
+# Dependencies
+node_modules/
+
+# Editors / OS
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store
