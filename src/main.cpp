@@ -48,6 +48,7 @@ struct Options {
     std::string matchFile;
     int matchQian = 0, matchHou = 0;
     std::vector<std::string> matchPatterns;
+    bool matchIgnoreCase = false;
     bool combo = false;
     std::string configPath;
 };
@@ -423,6 +424,8 @@ static bool loadMatchConfig(const std::string& path, Options& o, std::string& er
     std::string suffix = kvGet(kv, "suffix");
     int qian = atoi(kvGet(kv, "qian").c_str());
     int hou  = atoi(kvGet(kv, "hou").c_str());
+    std::string ic = kvGet(kv, "ignore_case");
+    o.matchIgnoreCase = (ic == "1" || ic == "true" || ic == "yes" || ic == "on");
     o.matchPatterns.clear();
     o.matchFile.clear();
     if (!file.empty()) {
@@ -535,6 +538,7 @@ static bool initGpu(Gpu& g, const Options& o, int devIndex) {
         cl_uchar seqhou  = (cl_uchar)o.alsoSeq;
         cl_uchar listNum = (cl_uchar)o.matchPatterns.size();
         cl_uchar mq = (cl_uchar)o.matchQian, mh = (cl_uchar)o.matchHou;
+        cl_uchar ignoreCase = (cl_uchar)(o.matchIgnoreCase ? 1 : 0);
         cl_uint rb0 = 0;
         check(g_ocl.clSetKernelArg(g.kScore,0,sizeof(cl_mem),&g.memInverse),"arg");
         check(g_ocl.clSetKernelArg(g.kScore,1,sizeof(cl_mem),&g.memResult),"arg");
@@ -544,7 +548,8 @@ static bool initGpu(Gpu& g, const Options& o, int devIndex) {
         check(g_ocl.clSetKernelArg(g.kScore,5,sizeof(cl_uchar),&listNum),"arg");
         check(g_ocl.clSetKernelArg(g.kScore,6,sizeof(cl_uchar),&mq),"arg");
         check(g_ocl.clSetKernelArg(g.kScore,7,sizeof(cl_uchar),&mh),"arg");
-        check(g_ocl.clSetKernelArg(g.kScore,8,sizeof(cl_uint),&rb0),"arg");
+        check(g_ocl.clSetKernelArg(g.kScore,8,sizeof(cl_uchar),&ignoreCase),"arg");
+        check(g_ocl.clSetKernelArg(g.kScore,9,sizeof(cl_uint),&rb0),"arg");
     } else if (o.mode == "match") {
         g.matchMode = true;
         std::vector<uint8_t> pats;
@@ -688,6 +693,7 @@ int main(int argc, char** argv) {
     if (o.combo) {
         printf("mode=combo lianhao_hou=%d shunzi_hou=%d match_patterns=%zu", o.hou, o.alsoSeq, o.matchPatterns.size());
         if (!o.matchFile.empty()) printf(" match_file=%s", o.matchFile.c_str());
+        if (o.matchIgnoreCase) printf(" ignore_case=1");
     } else {
         printf("mode=%s", o.mode.c_str());
         if (o.mode=="lianhao"||o.mode=="shunzi") printf(" hou=%d", o.hou);
@@ -751,7 +757,7 @@ int main(int argc, char** argv) {
         const size_t* pls = ls ? &ls : nullptr;
         for (int rr = 0; rr < BATCH; ++rr) {
             cl_uint rb = (cl_uint)(rr * (int)RESULT_STRIDE);
-            int rbIndex = o.combo ? 8 : ((o.mode=="match") ? 6 : 3);
+            int rbIndex = o.combo ? 9 : ((o.mode=="match") ? 6 : 3);
             check(g_ocl.clSetKernelArg(g.kScore, rbIndex, sizeof(cl_uint), &rb), "arg resultBase");
             size_t gs = invGlobal;
             err = g_ocl.clEnqueueNDRangeKernel(g.queue, g.kInv, 1, nullptr, &gs, pls, 0, nullptr, nullptr);
@@ -791,10 +797,18 @@ int main(int argc, char** argv) {
                     int same = trailSameCount(addr);
                     int seq  = trailSeqCount(addr);
                     bool m = false;
+                    auto fold = [](char c)->char { return (c>='A' && c<='Z') ? (char)(c+32) : c; };
                     for (auto& pp : o.matchPatterns) {
                         bool ok = true;
-                        for (int i=0;i<o.matchQian;i++){ char c=pp[i]; if (c!='?' && c!=addr[i]) { ok=false; break; } }
-                        if (ok) for (int i=0;i<o.matchHou;i++){ char c=pp[pp.size()-o.matchHou+i]; if (c!='?' && c!=addr[33-o.matchHou+1+i]) { ok=false; break; } }
+                        for (int i=0;i<o.matchQian;i++){
+                            char c=pp[i];
+                            if (c!='?' && (o.matchIgnoreCase ? fold(c)!=fold(addr[i]) : c!=addr[i])) { ok=false; break; }
+                        }
+                        if (ok) for (int i=0;i<o.matchHou;i++){
+                            char c=pp[pp.size()-o.matchHou+i];
+                            char a=addr[33-o.matchHou+1+i];
+                            if (c!='?' && (o.matchIgnoreCase ? fold(c)!=fold(a) : c!=a)) { ok=false; break; }
+                        }
                         if (ok) { m = true; break; }
                     }
                     bool isLian = (o.hou>0 && same>=o.hou);

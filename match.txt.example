@@ -7,6 +7,10 @@ file=address.txt
 qian=3
 hou=4
 
+# 忽略字母大小写（1=启用；默认 0=区分大小写）
+# 例：目标 XiAMENG 时，XiAMENg/XIAMENG/xiameng 等 64 种合法组合都算命中
+# ignore_case=1
+
 # 方式二：直接指定前后缀（? 为通配符）
 # prefix=TAb
 # suffix=xyz

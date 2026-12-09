@@ -55,6 +55,8 @@ shunzi_hou=8
 file=address.txt
 qian=3
 hou=4
+# 忽略大小写（1=启用；默认 0=区分大小写）
+# ignore_case=1
 # 方式二：直接前后缀（? 通配）
 # prefix=TAb
 # suffix=xyz
@@ -62,6 +64,7 @@ hou=4
 
 - 文件方式命中 → `高仿地址.txt`；内联前后缀命中 → `自定义地址.txt`；
 - `address.txt` 每行一个目标地址，`?` 为通配符；
+- `ignore_case=1` 时字母不区分大小写（大小写变体都算命中；例如 `XiAMENG` 的 64 种合法大小写组合都会被匹配），数字和 `?` 逻辑不变；
 - 仓库/发布包里有 `match.txt.example`，改名为 `match.txt` 即启用。
 
 ### 组合模式下的结果文件

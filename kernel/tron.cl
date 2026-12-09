@@ -1150,10 +1150,14 @@ __kernel void tron_score_match(__global mp_number * const pInverse, __global res
 }
 
 
+inline uchar tron_fold_case(uchar c) {
+    return (c >= 'A' && c <= 'Z') ? (uchar)(c + 32) : c;
+}
+
 __kernel void tron_score_combo(__global mp_number * const pInverse, __global result * const pResult,
                                const uchar lianhou, const uchar seqhou,
                                __global const uchar * const pats, const uchar listNum,
-                               const uchar qian, const uchar hou, const uint resultBase) {
+                               const uchar qian, const uchar hou, const uchar ignore_case, const uint resultBase) {
     const size_t id = get_global_id(0);
     __global const uchar * const hash = pInverse[id].d;
     uchar torn_hash[25];
@@ -1186,12 +1190,14 @@ __kernel void tron_score_combo(__global mp_number * const pInverse, __global res
             bool ok = true;
             for (int i = 0; i < (int)qian; ++i) {
                 uchar c = q[i];
-                if (c != 63 && (uchar)addr[i] != c) { ok = false; break; }
+                uchar a = (uchar)addr[i];
+                if (c != 63 && (ignore_case ? tron_fold_case(a) != tron_fold_case(c) : a != c)) { ok = false; break; }
             }
             if (ok) {
                 for (int i = 0; i < (int)hou; ++i) {
                     uchar c = q[(int)qian + i];
-                    if (c != 63 && (uchar)addr[33 - (int)hou + 1 + i] != c) { ok = false; break; }
+                    uchar a = (uchar)addr[33 - (int)hou + 1 + i];
+                    if (c != 63 && (ignore_case ? tron_fold_case(a) != tron_fold_case(c) : a != c)) { ok = false; break; }
                 }
             }
             if (ok) { hit = true; break; }
