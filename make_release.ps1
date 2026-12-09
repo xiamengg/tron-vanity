@@ -21,6 +21,8 @@ Copy-Item (Join-Path $root 'diy.txt') $pkg
 Copy-Item (Join-Path $root 'verify.mjs') $pkg
 Copy-Item (Join-Path $root 'verify_all.mjs') $pkg
 Copy-Item (Join-Path $root 'package.json') $pkg
+Copy-Item (Join-Path $root 'tron-vanity.ini') $pkg
+Copy-Item (Join-Path $root 'match.txt.example') $pkg
 Copy-Item (Join-Path $root 'docs\快速开始.md') (Join-Path $pkg '快速开始.md')
 
 $bats = Get-ChildItem $root -File -Filter '*.bat'
