@@ -524,8 +524,13 @@ static bool initGpu(Gpu& g, const Options& o, int devIndex) {
             for (int i=0;i<o.matchQian;i++) pats.push_back((uint8_t)s[i]);
             for (int i=0;i<o.matchHou;i++) pats.push_back((uint8_t)s[s.size()-o.matchHou+i]);
         }
-        g.memPats = g_ocl.clCreateBuffer(g.ctx, CL_MEM_READ_ONLY|CL_MEM_COPY_HOST_PTR,
-            pats.size()?pats.size():1, pats.empty()?nullptr:pats.data(), &err); check(err,"combo pattern buffer");
+        if (pats.empty()) {
+            g.memPats = g_ocl.clCreateBuffer(g.ctx, CL_MEM_READ_ONLY, 1, nullptr, &err);
+        } else {
+            g.memPats = g_ocl.clCreateBuffer(g.ctx, CL_MEM_READ_ONLY|CL_MEM_COPY_HOST_PTR,
+                pats.size(), pats.data(), &err);
+        }
+        check(err,"combo pattern buffer");
         cl_uchar lianhou = (cl_uchar)o.hou;
         cl_uchar seqhou  = (cl_uchar)o.alsoSeq;
         cl_uchar listNum = (cl_uchar)o.matchPatterns.size();
