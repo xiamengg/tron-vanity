@@ -1093,7 +1093,18 @@ __kernel void tron_score_lianhao(__global mp_number * const pInverse, __global r
     for (int i = 33; i > 33 - (int)hou; --i) {
         if (addr[i] == (char)want) score++; else break;
     }
-    if (score >= (int)hou) tron_result_update(id, hash, pResult, resultBase);
+    // also detect N-digit ascending Base58 sequence (顺子) in the same run
+    int last = B58_INDEX[(int)addr[33]];
+    int seq = 1;
+    if (last >= 0) {
+        for (int i = 1; i < 34; ++i) {
+            if (B58_INDEX[(int)addr[33 - i]] == last - i) seq++;
+            else break;
+        }
+    } else {
+        seq = 0;
+    }
+    if (score >= (int)hou || seq >= (int)hou) tron_result_update(id, hash, pResult, resultBase);
 }
 
 __kernel void tron_score_shunzi(__global mp_number * const pInverse, __global result * const pResult, const uchar hou, const uint resultBase) {

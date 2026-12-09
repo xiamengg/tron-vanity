@@ -50,7 +50,7 @@ static void printfU(const char* fmt, ...);
 static void usage(const char* exe) {
     printfU("tron-vanity - clean TRON (波场) GPU vanity address generator\n\n");
     printfU("Usage:\n");
-    printfU("  %s --mode lianhao --hou 6                 # 尾号 6 位相同（6A，含更高连号）\n", exe);
+    printfU("  %s --mode lianhao --hou 6                 # 尾号 6 位相同（6A，含更高连号；同时统计 6 位顺子）\n", exe);
     printfU("  %s --mode shunzi  --hou 6                 # 尾号 6 位顺子（Base58 序号连续）\n", exe);
     printfU("  %s --mode match --file list.txt --qian 3 --hou 4   # 仿首3尾4（'?'为通配）\n", exe);
     printfU("  %s --mode match --prefix TABC --suffix XYZ  # 直接给前后缀（'?'通配）\n", exe);
@@ -215,6 +215,9 @@ static int trailSeqCount(const std::string& a) {
 static std::string categorizeFile(const Options& o, const std::string& addr) {
     if (o.mode == "lianhao") {
         int n = trailSameCount(addr);
+        int s = trailSeqCount(addr);
+        // combined mode: lianhao runs also detect N-digit ascending sequences
+        if (s >= o.hou && s > n) return std::to_string(s) + "位顺子地址.txt";
         char c = addr[33];
         const char* cls = (c >= '0' && c <= '9') ? "数字" : "字母";
         return std::to_string(n) + "A" + cls + "地址.txt";
@@ -466,7 +469,13 @@ static bool hostPatternCheck(const Options& o, const std::string& addr) {
     if (o.mode=="lianhao") {
         char c = addr[33]; int n=1;
         for (int i=32;i>=0 && n<o.hou;i--){ if (addr[i]==c) n++; else break; }
-        return n>=o.hou;
+        if (n>=o.hou) return true;
+        // combined mode: accept N-digit ascending Base58 sequence as well
+        int last = idx(addr[33]);
+        if (last < 0) return false;
+        int s = 1;
+        for (int i=1;i<34;i++){ if (idx(addr[33-i]) == last-i) s++; else break; }
+        return s>=o.hou;
     }
     if (o.mode=="shunzi") {
         int last = idx(addr[33]);
@@ -502,7 +511,7 @@ int main(int argc, char** argv) {
     printf("tron-vanity - clean TRON vanity generator (no network code)\n");
     printU(("结果目录: " + outDir + "\n").c_str());
     if (o.outputExplicit) printU(("结果文件: " + singleOut + "\n").c_str());
-    printU("保存规则: 连号按实际位数分类，如 6A数字地址.txt / 7A字母地址.txt；顺子为 N位顺子地址.txt；高仿为 高仿地址.txt；自定义为 自定义地址.txt\n");
+    printU("保存规则: 连号按实际位数分类，如 6A数字地址.txt / 7A字母地址.txt；连号模式同时检测同长度顺子（N位顺子地址.txt）；高仿为 高仿地址.txt；自定义为 自定义地址.txt\n");
     printf("mode=%s", o.mode.c_str());
     if (o.mode=="lianhao"||o.mode=="shunzi") printf(" hou=%d", o.hou);
     else printf(" qian=%d hou=%d patterns=%zu", o.qian, o.hou, o.patterns.size());
