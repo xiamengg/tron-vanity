@@ -1,16 +1,16 @@
-﻿{
-    "name":  "tron-vanity",
-    "version":  "1.1.0",
-    "private":  true,
-    "type":  "module",
-    "description":  "Clean, auditable TRON (娉㈠満) GPU vanity address generator (Windows + OpenCL)",
-    "license":  "MIT",
-    "scripts":  {
-                    "verify":  "node verify.mjs",
-                    "verify:all":  "node verify_all.mjs ."
-                },
-    "dependencies":  {
-                         "@noble/hashes":  "2.5.0",
-                         "@noble/secp256k1":  "3.2.0"
-                     }
+{
+  "name": "tron-vanity",
+  "version": "1.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Clean, auditable TRON GPU vanity address generator (Windows + OpenCL)",
+  "license": "MIT",
+  "scripts": {
+    "verify": "node verify.mjs",
+    "verify:all": "node verify_all.mjs ."
+  },
+  "dependencies": {
+    "@noble/hashes": "2.5.0",
+    "@noble/secp256k1": "3.2.0"
+  }
 }
