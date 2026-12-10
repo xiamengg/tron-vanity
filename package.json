@@ -1,6 +1,6 @@
 {
   "name": "tron-vanity",
-  "version": "1.1.1",
+  "version": "1.1.2",
   "private": true,
   "type": "module",
   "description": "Clean, auditable TRON GPU vanity address generator (Windows + OpenCL)",

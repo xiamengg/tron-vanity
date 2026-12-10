@@ -1024,7 +1024,7 @@ __constant  char alphabet[] =
 
 void base58encode(const uchar *input, char *output, int input_len) {
 
-  __private uint digits[32] = {0};
+  __private uint digits[64] = {0};
   int digit_count = 1;
   for (int i = 0; i < input_len; i++) {
     uint carry = input[i];
@@ -1085,7 +1085,7 @@ __kernel void tron_score_lianhao(__global mp_number * const pInverse, __global r
     const size_t id = get_global_id(0);
     __global const uchar * const hash = pInverse[id].d;
     uchar torn_hash[25];
-    char addr[34];
+    char addr[40];
     ethhash_to_tronhash(hash, torn_hash);
     base58encode(torn_hash, addr, 25);
     uchar want = addr[33];
@@ -1111,7 +1111,7 @@ __kernel void tron_score_shunzi(__global mp_number * const pInverse, __global re
     const size_t id = get_global_id(0);
     __global const uchar * const hash = pInverse[id].d;
     uchar torn_hash[25];
-    char addr[34];
+    char addr[40];
     ethhash_to_tronhash(hash, torn_hash);
     base58encode(torn_hash, addr, 25);
     int last = B58_INDEX[(int)addr[33]];
@@ -1129,7 +1129,7 @@ __kernel void tron_score_match(__global mp_number * const pInverse, __global res
     const size_t id = get_global_id(0);
     __global const uchar * const hash = pInverse[id].d;
     uchar torn_hash[25];
-    char addr[34];
+    char addr[40];
     ethhash_to_tronhash(hash, torn_hash);
     base58encode(torn_hash, addr, 25);
     for (int p = 0; p < (int)listNum; ++p) {
@@ -1150,10 +1150,6 @@ __kernel void tron_score_match(__global mp_number * const pInverse, __global res
 }
 
 
-inline uchar tron_fold_case(uchar c) {
-    return (c >= 'A' && c <= 'Z') ? (uchar)(c + 32) : c;
-}
-
 __kernel void tron_score_combo(__global mp_number * const pInverse, __global result * const pResult,
                                const uchar lianhou, const uchar seqhou,
                                __global const uchar * const pats, const uchar listNum,
@@ -1161,7 +1157,7 @@ __kernel void tron_score_combo(__global mp_number * const pInverse, __global res
     const size_t id = get_global_id(0);
     __global const uchar * const hash = pInverse[id].d;
     uchar torn_hash[25];
-    char addr[34];
+    char addr[40];
     ethhash_to_tronhash(hash, torn_hash);
     base58encode(torn_hash, addr, 25);
     bool hit = false;
@@ -1190,14 +1186,30 @@ __kernel void tron_score_combo(__global mp_number * const pInverse, __global res
             bool ok = true;
             for (int i = 0; i < (int)qian; ++i) {
                 uchar c = q[i];
+                if (c == 63) continue;
                 uchar a = (uchar)addr[i];
-                if (c != 63 && (ignore_case ? tron_fold_case(a) != tron_fold_case(c) : a != c)) { ok = false; break; }
+                if (ignore_case) {
+                    uchar ca = c, aa = a;
+                    if (ca >= 'A' && ca <= 'Z') ca = (uchar)(ca + 32);
+                    if (aa >= 'A' && aa <= 'Z') aa = (uchar)(aa + 32);
+                    if (aa != ca) { ok = false; break; }
+                } else {
+                    if (a != c) { ok = false; break; }
+                }
             }
             if (ok) {
                 for (int i = 0; i < (int)hou; ++i) {
                     uchar c = q[(int)qian + i];
+                    if (c == 63) continue;
                     uchar a = (uchar)addr[33 - (int)hou + 1 + i];
-                    if (c != 63 && (ignore_case ? tron_fold_case(a) != tron_fold_case(c) : a != c)) { ok = false; break; }
+                    if (ignore_case) {
+                        uchar ca = c, aa = a;
+                        if (ca >= 'A' && ca <= 'Z') ca = (uchar)(ca + 32);
+                        if (aa >= 'A' && aa <= 'Z') aa = (uchar)(aa + 32);
+                        if (aa != ca) { ok = false; break; }
+                    } else {
+                        if (a != c) { ok = false; break; }
+                    }
                 }
             }
             if (ok) { hit = true; break; }

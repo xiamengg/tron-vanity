@@ -691,15 +691,15 @@ int main(int argc, char** argv) {
     if (o.outputExplicit) printU(("结果文件: " + singleOut + "\n").c_str());
     printU("保存规则: 连号按实际位数分类，如 6A数字地址.txt / 7A字母地址.txt；顺子按实际位数（N位顺子地址.txt）；高仿为 高仿地址.txt；自定义为 自定义地址.txt；同一密钥可同时写入多个分类文件\n");
     if (o.combo) {
-        printf("mode=combo lianhao_hou=%d shunzi_hou=%d match_patterns=%zu", o.hou, o.alsoSeq, o.matchPatterns.size());
-        if (!o.matchFile.empty()) printf(" match_file=%s", o.matchFile.c_str());
-        if (o.matchIgnoreCase) printf(" ignore_case=1");
+        printfU("mode=combo lianhao_hou=%d shunzi_hou=%d match_patterns=%zu", o.hou, o.alsoSeq, o.matchPatterns.size());
+        if (!o.matchFile.empty()) printfU(" match_file=%s", o.matchFile.c_str());
+        if (o.matchIgnoreCase) printfU(" ignore_case=1");
     } else {
-        printf("mode=%s", o.mode.c_str());
-        if (o.mode=="lianhao"||o.mode=="shunzi") printf(" hou=%d", o.hou);
-        else printf(" qian=%d hou=%d patterns=%zu", o.qian, o.hou, o.patterns.size());
+        printfU("mode=%s", o.mode.c_str());
+        if (o.mode=="lianhao"||o.mode=="shunzi") printfU(" hou=%d", o.hou);
+        else printfU(" qian=%d hou=%d patterns=%zu", o.qian, o.hou, o.patterns.size());
     }
-    printf(" size=%d device=%d\n", o.inverseSize*o.inverseMultiple, o.device);
+    printfU(" size=%d device=%d\n", o.inverseSize*o.inverseMultiple, o.device);
 
     Gpu g;
     if (!initGpu(g,o,o.device)) return 1;
