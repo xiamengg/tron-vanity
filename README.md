@@ -38,13 +38,13 @@ max_hits=0
 
 # 目标：7A+ 开跑；只输出 8 位及以上顺子（顺子位数独立于连号位数）
 lianhao_hou=7
-# 连号忽略大小写：1=开启（CccccCCCC 算 9A）；0=关闭（默认，严格区分大小写）
-lianhao_ignore_case=0
+# 忽略大小写连号：独立阈值，0=关闭（默认）；例：=8 时普通 7A 照常，大小写混用需 8A 才输出
+lianhao_ignore_case_hou=0
 shunzi_hou=8
 ```
 
 - `lianhao_hou=N`：输出 N 位及以上连号；0=关闭，按实际命中位数自动分文件；
-- `lianhao_ignore_case=1`：连号忽略字母大小写（`CccccCCCC` 算 9A；数字不受影响）。开启后，**大小写混用**的连号单独保存为 `NA不区分大小写字母地址.txt`；纯大写/纯小写仍在 `NA字母地址.txt`，纯数字仍在 `NA数字地址.txt`。默认 `0`（严格区分大小写）；
+- `lianhao_ignore_case_hou=N`：**忽略大小写连号的独立阈值**，0=关闭（默认）。普通严格区分大小写的连号仍由 `lianhao_hou` 控制；大小写混用的连号需达到 N 位才输出，并单独保存为 `NA不区分大小写字母地址.txt`。例如 `lianhao_hou=7` + `lianhao_ignore_case_hou=8`：普通 7A 照常输出，忽略大小写连号要 8A 才输出；纯大写/纯小写仍在 `NA字母地址.txt`，纯数字仍在 `NA数字地址.txt`。旧 `lianhao_ignore_case=1` 仍兼容（等价于阈值取 `lianhao_hou`）；
 - `shunzi_hou=N`：**独立**设置顺子位数；0=关闭，只输出 ≥N 位的顺子；
 - 同一地址若同时满足多个规则，会**分别写入多个分类文件**（同一私钥允许出现在多个文件里）；
 - 还可配置 `inverse_multiple / batch / local / max_hits / device / inverse_size / output`。
@@ -67,13 +67,13 @@ hou=4
 
 - 文件方式命中 → `高仿地址.txt`；内联前后缀命中 → `自定义地址.txt`；
 - `address.txt` 每行一个目标地址，`?` 为通配符；
-- `ignore_case=1` 时字母不区分大小写（大小写变体都算命中；例如 `XiAMENG` 的 64 种合法大小写组合都会被匹配），数字和 `?` 逻辑不变；高仿的 `ignore_case` 与连号的 `lianhao_ignore_case` 相互独立；
+- `ignore_case=1` 时字母不区分大小写（大小写变体都算命中；例如 `XiAMENG` 的 64 种合法大小写组合都会被匹配），数字和 `?` 逻辑不变；高仿的 `ignore_case` 与连号的 `lianhao_ignore_case_hou` 相互独立；
 - 仓库/发布包里有 `match.txt.example`，改名为 `match.txt` 即启用。
 
 ### 组合模式下的结果文件
 
 - 连号 → `7A数字地址.txt / 7A字母地址.txt / 8A...`（按实际位数）
-- 忽略大小写连号且大小写混用 → `9A不区分大小写字母地址.txt`（仅 `lianhao_ignore_case=1` 时；纯大小写仍进普通字母文件）
+- 忽略大小写连号且大小写混用 → `9A不区分大小写字母地址.txt`（需达到 `lianhao_ignore_case_hou`；纯大小写仍进普通字母文件）
 - 顺子 → `N位顺子地址.txt`（按实际位数）
 - 高仿 → `高仿地址.txt`；自定义 → `自定义地址.txt`
 - **同一私钥可同时出现在多个文件中**（例如同时满足 7A 和 8 位顺子）
@@ -93,7 +93,7 @@ hou=4
 | 8 位连号、尾字符是字母 | `8A字母地址.txt` |
 | 9 位连号、尾字符是数字/字母 | `9A数字地址.txt` / `9A字母地址.txt` |
 | 10 位及以上连号 | `10A数字地址.txt` / `10A字母地址.txt`（位数自动递增，无上限） |
-| 忽略大小写连号，且大小写混用（如 `CccccCCCC`，`lianhao_ignore_case=1`） | `9A不区分大小写字母地址.txt`（按实际位数，如 8A/9A/10A…） |
+| 忽略大小写连号，且大小写混用（如 `CccccCCCC`，达到 `lianhao_ignore_case_hou`） | `9A不区分大小写字母地址.txt`（按实际位数，如 8A/9A/10A…） |
 | 6 位顺子（Base58 序号连续） | `6位顺子地址.txt` |
 | 9 位 / 10 位顺子 | `9位顺子地址.txt` / `10位顺子地址.txt` |
 | 高仿模式（--file） | `高仿地址.txt` |

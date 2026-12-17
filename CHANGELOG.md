@@ -1,5 +1,14 @@
 # Changelog
 
+## v1.1.4 (2026-12-17)
+
+### 变更
+- 忽略大小写连号改为**独立阈值** `lianhao_ignore_case_hou=N`（0=关闭）：
+  - 普通严格区分大小写连号仍由 `lianhao_hou` 控制；大小写混用的连号达到 `lianhao_ignore_case_hou` 才输出到 `NA不区分大小写字母地址.txt`
+  - 例：`lianhao_hou=7` + `lianhao_ignore_case_hou=8` → 普通 7A 照常输出，忽略大小写连号需 8A 才输出
+  - 旧 `lianhao_ignore_case=1` 兼容：等价于忽略大小写阈值取 `lianhao_hou`
+  - 命令行新增 `--lianhao-ignore-case-hou N`；旧 `--lianhao-ignore-case` 等价于阈值取 `--hou`
+
 ## v1.1.3 (2026-12-17)
 
 ### 新增

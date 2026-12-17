@@ -45,7 +45,7 @@ struct Options {
     int batch = 16;
     bool listOnly = false;
     int alsoSeq = 0;
-    bool lianhaoIgnoreCase = false;
+    int lianhaoIgnoreCaseHou = 0;
     std::string matchFile;
     int matchQian = 0, matchHou = 0;
     std::vector<std::string> matchPatterns;
@@ -60,7 +60,7 @@ static void usage(const char* exe) {
     printfU("tron-vanity - clean TRON (波场) GPU vanity address generator\n\n");
     printfU("Usage:\n");
     printfU("  %s --mode lianhao --hou 6                 # 尾号 6 位相同（6A，含更高连号；同时统计 6 位顺子）\n", exe);
-    printfU("     加 --lianhao-ignore-case 后连号忽略大小写（CccccCCCC 算 9A；混合大小写另存 NA不区分大小写字母地址.txt）\n");
+    printfU("  --lianhao-ignore-case-hou N  忽略大小写连号的独立阈值（混合大小写另存 NA不区分大小写字母地址.txt）；旧 --lianhao-ignore-case = 阈值取 --hou\n");
     printfU("  %s --mode shunzi  --hou 6                 # 尾号 6 位顺子（Base58 序号连续）\n", exe);
     printfU("  %s --mode match --file list.txt --qian 3 --hou 4   # 仿首3尾4（'?'为通配）\n", exe);
     printfU("  %s --mode match --prefix TABC --suffix XYZ  # 直接给前后缀（'?'通配）\n", exe);
@@ -79,6 +79,7 @@ static void usage(const char* exe) {
 }
 
 static bool parseArgs(int argc, char** argv, Options& o) {
+    bool legacyLianCI = false, ciHouFlag = false;
     for (int i=1;i<argc;i++) {
         std::string a = argv[i];
         auto need = [&](const char* name) -> const char* {
@@ -100,13 +101,16 @@ static bool parseArgs(int argc, char** argv, Options& o) {
         else if (a=="--output") { o.output = need("--output"); o.outputExplicit = true; }
         else if (a=="--max-hits") o.maxHits = atoll(need("--max-hits"));
         else if (a=="--batch") o.batch = atoi(need("--batch"));
-        else if (a=="--lianhao-ignore-case") o.lianhaoIgnoreCase = true;
+        else if (a=="--lianhao-ignore-case-hou") { o.lianhaoIgnoreCaseHou = atoi(need("--lianhao-ignore-case-hou")); ciHouFlag = true; }
+        else if (a=="--lianhao-ignore-case") legacyLianCI = true;
         else if (a=="--config") o.configPath = need("--config");
         else { fprintf(stderr,"unknown argument: %s\n", a.c_str()); return false; }
     }
     if (o.mode != "lianhao" && o.mode != "shunzi" && o.mode != "match") {
         fprintf(stderr,"bad --mode (lianhao|shunzi|match)\n"); return false;
     }
+    if (legacyLianCI && !ciHouFlag) o.lianhaoIgnoreCaseHou = o.hou; // legacy flag: threshold = hou
+    if (o.lianhaoIgnoreCaseHou < 0 || o.lianhaoIgnoreCaseHou > 33) { fprintf(stderr,"bad --lianhao-ignore-case-hou\n"); return false; }
     if (o.hou < 1 || o.hou > 30) { fprintf(stderr,"bad --hou\n"); return false; }
     if (o.inverseSize < 2 || o.inverseSize > 1024) { fprintf(stderr,"bad --inverse-size\n"); return false; }
     if (o.inverseMultiple < 1 || o.inverseMultiple > 65536) { fprintf(stderr,"bad --inverse-multiple\n"); return false; }
@@ -223,6 +227,15 @@ static int trailSameCountCI(const std::string& a) {
     for (int i = 32; i >= 0 && n < 33; --i) { if (asciiFoldChar(a[i]) == c) n++; else break; }
     return n;
 }
+static bool hasMixedCaseRun(const std::string& a, int n) {
+    bool up = false, lo = false;
+    for (int i = 34 - n; i < 34; ++i) {
+        char c = a[i];
+        if (c >= 'A' && c <= 'Z') up = true;
+        else if (c >= 'a' && c <= 'z') lo = true;
+    }
+    return up && lo;
+}
 static std::string lianCategoryName(int n, const std::string& a) {
     char c = a[33];
     if (c >= '0' && c <= '9') return std::to_string(n) + "A数字地址.txt";
@@ -244,10 +257,13 @@ static int trailSeqCount(const std::string& a) {
 }
 static std::string categorizeFile(const Options& o, const std::string& addr) {
     if (o.mode == "lianhao") {
-        int n = o.lianhaoIgnoreCase ? trailSameCountCI(addr) : trailSameCount(addr);
+        int n = trailSameCount(addr);
+        int ci = trailSameCountCI(addr);
+        bool ciq = o.lianhaoIgnoreCaseHou > 0 && ci >= o.lianhaoIgnoreCaseHou && hasMixedCaseRun(addr, ci);
         int s = trailSeqCount(addr);
         // combined mode: lianhao runs also detect N-digit ascending sequences
-        if (s >= o.hou && s > n) return std::to_string(s) + "位顺子地址.txt";
+        if (s >= o.hou && s > n && !ciq) return std::to_string(s) + "位顺子地址.txt";
+        if (ciq) return std::to_string(ci) + "A不区分大小写字母地址.txt";
         return lianCategoryName(n, addr);
     }
     if (o.mode == "shunzi") {
@@ -415,6 +431,7 @@ static bool loadMainConfig(const std::string& path, Options& o, std::string& err
     auto kv = parseKV(text);
     o.hou = 0;
     o.alsoSeq = 0;
+    bool legacyLianCI = false, ciHouSeen = false;
     for (auto& x : kv) {
         const std::string& k = x.first;
         const std::string& v = x.second;
@@ -426,10 +443,13 @@ static bool loadMainConfig(const std::string& path, Options& o, std::string& err
         else if (k == "max_hits") o.maxHits = atoll(v.c_str());
         else if (k == "output") { o.output = v; o.outputExplicit = !v.empty(); }
         else if (k == "lianhao_hou") o.hou = atoi(v.c_str());
-        else if (k == "lianhao_ignore_case") o.lianhaoIgnoreCase = (v == "1" || v == "true" || v == "yes" || v == "on");
+        else if (k == "lianhao_ignore_case_hou") { o.lianhaoIgnoreCaseHou = atoi(v.c_str()); ciHouSeen = true; }
+        else if (k == "lianhao_ignore_case") legacyLianCI = (v == "1" || v == "true" || v == "yes" || v == "on");
         else if (k == "shunzi_hou") o.alsoSeq = atoi(v.c_str());
     }
+    if (!ciHouSeen && legacyLianCI && o.lianhaoIgnoreCaseHou == 0) o.lianhaoIgnoreCaseHou = o.hou; // 1.1.3 backward compatibility
     if (o.hou < 0 || o.hou > 33) { err = "lianhao_hou must be 0..33"; return false; }
+    if (o.lianhaoIgnoreCaseHou < 0 || o.lianhaoIgnoreCaseHou > 33) { err = "lianhao_ignore_case_hou must be 0..33"; return false; }
     if (o.alsoSeq < 0 || o.alsoSeq > 33) { err = "shunzi_hou must be 0..33"; return false; }
     if (o.inverseMultiple < 1 || o.inverseMultiple > 65536) { err = "inverse_multiple out of range"; return false; }
     if (o.batch < 1 || o.batch > 64) { err = "batch out of range"; return false; }
@@ -559,7 +579,7 @@ static bool initGpu(Gpu& g, const Options& o, int devIndex) {
         cl_uchar listNum = (cl_uchar)o.matchPatterns.size();
         cl_uchar mq = (cl_uchar)o.matchQian, mh = (cl_uchar)o.matchHou;
         cl_uchar ignoreCase = (cl_uchar)(o.matchIgnoreCase ? 1 : 0);
-        cl_uchar lianIgnoreCase = (cl_uchar)(o.lianhaoIgnoreCase ? 1 : 0);
+        cl_uchar liancihou = (cl_uchar)o.lianhaoIgnoreCaseHou;
         cl_uint rb0 = 0;
         check(g_ocl.clSetKernelArg(g.kScore,0,sizeof(cl_mem),&g.memInverse),"arg");
         check(g_ocl.clSetKernelArg(g.kScore,1,sizeof(cl_mem),&g.memResult),"arg");
@@ -570,7 +590,7 @@ static bool initGpu(Gpu& g, const Options& o, int devIndex) {
         check(g_ocl.clSetKernelArg(g.kScore,6,sizeof(cl_uchar),&mq),"arg");
         check(g_ocl.clSetKernelArg(g.kScore,7,sizeof(cl_uchar),&mh),"arg");
         check(g_ocl.clSetKernelArg(g.kScore,8,sizeof(cl_uchar),&ignoreCase),"arg");
-        check(g_ocl.clSetKernelArg(g.kScore,9,sizeof(cl_uchar),&lianIgnoreCase),"arg");
+        check(g_ocl.clSetKernelArg(g.kScore,9,sizeof(cl_uchar),&liancihou),"arg");
         check(g_ocl.clSetKernelArg(g.kScore,10,sizeof(cl_uint),&rb0),"arg");
     } else if (o.mode == "match") {
         g.matchMode = true;
@@ -593,12 +613,12 @@ static bool initGpu(Gpu& g, const Options& o, int devIndex) {
         check(g_ocl.clSetKernelArg(g.kScore,6,sizeof(cl_uint),&rb0),"arg");
     } else if (o.mode == "lianhao") {
         cl_uchar hou = (cl_uchar)o.hou;
-        cl_uchar lianIgnoreCase = (cl_uchar)(o.lianhaoIgnoreCase ? 1 : 0);
+        cl_uchar liancihou = (cl_uchar)o.lianhaoIgnoreCaseHou;
         cl_uint rb0=0;
         check(g_ocl.clSetKernelArg(g.kScore,0,sizeof(cl_mem),&g.memInverse),"arg");
         check(g_ocl.clSetKernelArg(g.kScore,1,sizeof(cl_mem),&g.memResult),"arg");
         check(g_ocl.clSetKernelArg(g.kScore,2,sizeof(cl_uchar),&hou),"arg");
-        check(g_ocl.clSetKernelArg(g.kScore,3,sizeof(cl_uchar),&lianIgnoreCase),"arg");
+        check(g_ocl.clSetKernelArg(g.kScore,3,sizeof(cl_uchar),&liancihou),"arg");
         check(g_ocl.clSetKernelArg(g.kScore,4,sizeof(cl_uint),&rb0),"arg");
     } else {
         cl_uchar hou = (cl_uchar)o.hou;
@@ -654,8 +674,11 @@ static bool hostPatternCheck(const Options& o, const std::string& addr) {
     const char* B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
     auto idx = [&](char c)->int { const char* p = strchr(B58,c); return p? (int)(p-B58):-1; };
     if (o.mode=="lianhao") {
-        int n = o.lianhaoIgnoreCase ? trailSameCountCI(addr) : trailSameCount(addr);
-        if (n>=o.hou) return true;
+        if (trailSameCount(addr) >= o.hou) return true;
+        if (o.lianhaoIgnoreCaseHou > 0) {
+            int ci = trailSameCountCI(addr);
+            if (ci >= o.lianhaoIgnoreCaseHou && hasMixedCaseRun(addr, ci)) return true;
+        }
         // combined mode: accept N-digit ascending Base58 sequence as well
         int last = idx(addr[33]);
         if (last < 0) return false;
@@ -697,8 +720,8 @@ int main(int argc, char** argv) {
         if (fileExistsU8(mcfg)) {
             if (!loadMatchConfig(mcfg, o, err)) { fprintf(stderr, "match config error: %s\n", err.c_str()); return 1; }
         }
-        if (o.hou <= 0 && o.alsoSeq <= 0 && o.matchPatterns.empty()) {
-            fprintf(stderr, "config: no enabled target (set lianhao_hou / shunzi_hou, or create match.txt)\n");
+        if (o.hou <= 0 && o.alsoSeq <= 0 && o.matchPatterns.empty() && o.lianhaoIgnoreCaseHou <= 0) {
+            fprintf(stderr, "config: no enabled target (set lianhao_hou / lianhao_ignore_case_hou / shunzi_hou, or create match.txt)\n");
             return 1;
         }
         o.combo = true;
@@ -722,13 +745,13 @@ int main(int argc, char** argv) {
     printU("保存规则: 连号按实际位数分类，如 6A数字地址.txt / 7A字母地址.txt；连号忽略大小写时混合大小写另存 NA不区分大小写字母地址.txt；顺子按实际位数（N位顺子地址.txt）；高仿为 高仿地址.txt；自定义为 自定义地址.txt；同一密钥可同时写入多个分类文件\n");
     if (o.combo) {
         printfU("mode=combo lianhao_hou=%d shunzi_hou=%d match_patterns=%zu", o.hou, o.alsoSeq, o.matchPatterns.size());
-        if (o.lianhaoIgnoreCase) printfU(" lianhao_ignore_case=1");
+        if (o.lianhaoIgnoreCaseHou > 0) printfU(" lianhao_ignore_case_hou=%d", o.lianhaoIgnoreCaseHou);
         if (!o.matchFile.empty()) printfU(" match_file=%s", o.matchFile.c_str());
         if (o.matchIgnoreCase) printfU(" ignore_case=1");
     } else {
         printfU("mode=%s", o.mode.c_str());
         if (o.mode=="lianhao"||o.mode=="shunzi") printfU(" hou=%d", o.hou);
-        if (o.mode=="lianhao" && o.lianhaoIgnoreCase) printfU(" lianhao_ignore_case=1");
+        if (o.mode=="lianhao" && o.lianhaoIgnoreCaseHou > 0) printfU(" lianhao_ignore_case_hou=%d", o.lianhaoIgnoreCaseHou);
         else printfU(" qian=%d hou=%d patterns=%zu", o.qian, o.hou, o.patterns.size());
     }
     printfU(" size=%d device=%d\n", o.inverseSize*o.inverseMultiple, o.device);
@@ -753,8 +776,8 @@ int main(int argc, char** argv) {
     std::string runStart = nowString();
     std::string statusPath = outDir + "\\运行状态.txt";
     std::string modeDesc;
-    if (o.combo) modeDesc = "combo lianhao=" + std::to_string(o.hou) + (o.lianhaoIgnoreCase ? std::string(" lianhao_ci=1") : std::string("")) + " shunzi=" + std::to_string(o.alsoSeq) + " match=" + std::to_string(o.matchPatterns.size());
-    else { modeDesc = o.mode; if (o.mode=="lianhao" || o.mode=="shunzi") modeDesc += " hou=" + std::to_string(o.hou); if (o.mode=="lianhao" && o.lianhaoIgnoreCase) modeDesc += " lianhao_ci=1"; }
+    if (o.combo) modeDesc = "combo lianhao=" + std::to_string(o.hou) + (o.lianhaoIgnoreCaseHou > 0 ? " lianhao_ci=" + std::to_string(o.lianhaoIgnoreCaseHou) : std::string("")) + " shunzi=" + std::to_string(o.alsoSeq) + " match=" + std::to_string(o.matchPatterns.size());
+    else { modeDesc = o.mode; if (o.mode=="lianhao" || o.mode=="shunzi") modeDesc += " hou=" + std::to_string(o.hou); if (o.mode=="lianhao" && o.lianhaoIgnoreCaseHou > 0) modeDesc += " lianhao_ci=" + std::to_string(o.lianhaoIgnoreCaseHou); }
     auto tStatus = std::chrono::steady_clock::now();
     writeUtf8FileOverwrite(statusPath, "status=starting\nmode=" + modeDesc + "\nstart=" + runStart + "\n");
 
@@ -826,7 +849,8 @@ int main(int argc, char** argv) {
                 }
                 std::vector<std::string> targetFiles;
                 if (o.combo) {
-                    int same = o.lianhaoIgnoreCase ? trailSameCountCI(addr) : trailSameCount(addr);
+                    int sameExact = trailSameCount(addr);
+                    int sameCI = trailSameCountCI(addr);
                     int seq  = trailSeqCount(addr);
                     bool m = false;
                     auto fold = [](char c)->char { return (c>='A' && c<='Z') ? (char)(c+32) : c; };
@@ -843,10 +867,13 @@ int main(int argc, char** argv) {
                         }
                         if (ok) { m = true; break; }
                     }
-                    bool isLian = (o.hou>0 && same>=o.hou);
+                    bool isLianExact = (o.hou>0 && sameExact>=o.hou);
+                    bool isLianCI = (o.lianhaoIgnoreCaseHou>0 && sameCI>=o.lianhaoIgnoreCaseHou && hasMixedCaseRun(addr, sameCI));
+                    bool isLian = isLianExact || isLianCI;
                     bool isSeq  = (o.alsoSeq>0 && seq>=o.alsoSeq);
                     if (!(isLian || isSeq || m)) { outMsg("\n[warn] kernel hit does not match any target, skipped: " + addr + "\n"); continue; }
-                    if (isLian) targetFiles.push_back(lianCategoryName(same, addr));
+                    if (isLianExact) targetFiles.push_back(lianCategoryName(sameExact, addr));
+                    if (isLianCI) targetFiles.push_back(std::to_string(sameCI) + "A不区分大小写字母地址.txt");
                     if (isSeq) targetFiles.push_back(std::to_string(seq)+"位顺子地址.txt");
                     if (m) targetFiles.push_back(o.matchFile.empty() ? "自定义地址.txt" : "高仿地址.txt");
                 } else {

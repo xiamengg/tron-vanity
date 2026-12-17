@@ -1081,7 +1081,7 @@ void tron_result_update(const size_t id, __global const uchar * const hash, __gl
     }
 }
 
-__kernel void tron_score_lianhao(__global mp_number * const pInverse, __global result * const pResult, const uchar hou, const uchar lian_ignore_case, const uint resultBase) {
+__kernel void tron_score_lianhao(__global mp_number * const pInverse, __global result * const pResult, const uchar hou, const uchar liancihou, const uint resultBase) {
     const size_t id = get_global_id(0);
     __global const uchar * const hash = pInverse[id].d;
     uchar torn_hash[25];
@@ -1091,17 +1091,25 @@ __kernel void tron_score_lianhao(__global mp_number * const pInverse, __global r
     uchar want = addr[33];
     int score = 0;
     for (int i = 33; i > 33 - (int)hou; --i) {
-        uchar a = (uchar)addr[i];
-        bool same;
-        if (lian_ignore_case) {
-            uchar aa = a, ww = want;
-            if (aa >= 'A' && aa <= 'Z') aa = (uchar)(aa + 32);
-            if (ww >= 'A' && ww <= 'Z') ww = (uchar)(ww + 32);
-            same = (aa == ww);
-        } else {
-            same = (a == (uchar)want);
+        if (addr[i] == (char)want) score++; else break;
+    }
+    bool hit = (score >= (int)hou);
+    // independent case-insensitive lianhao threshold: mixed-case runs only
+    if (!hit && liancihou > 0) {
+        uchar wf = want;
+        if (wf >= 'A' && wf <= 'Z') wf = (uchar)(wf + 32);
+        int cis = 0;
+        bool hasUp = false, hasLo = false;
+        for (int i = 33; i > 0 && cis < 33; --i) {
+            uchar a = (uchar)addr[i];
+            uchar af = a;
+            if (af >= 'A' && af <= 'Z') af = (uchar)(af + 32);
+            if (af != wf) break;
+            cis++;
+            if (a >= 'A' && a <= 'Z') hasUp = true;
+            else if (a >= 'a' && a <= 'z') hasLo = true;
         }
-        if (same) score++; else break;
+        if (cis >= (int)liancihou && hasUp && hasLo) hit = true;
     }
     // also detect N-digit ascending Base58 sequence (顺子) in the same run
     int last = B58_INDEX[(int)addr[33]];
@@ -1114,7 +1122,7 @@ __kernel void tron_score_lianhao(__global mp_number * const pInverse, __global r
     } else {
         seq = 0;
     }
-    if (score >= (int)hou || seq >= (int)hou) tron_result_update(id, hash, pResult, resultBase);
+    if (hit || seq >= (int)hou) tron_result_update(id, hash, pResult, resultBase);
 }
 
 __kernel void tron_score_shunzi(__global mp_number * const pInverse, __global result * const pResult, const uchar hou, const uint resultBase) {
@@ -1163,7 +1171,7 @@ __kernel void tron_score_match(__global mp_number * const pInverse, __global res
 __kernel void tron_score_combo(__global mp_number * const pInverse, __global result * const pResult,
                                const uchar lianhou, const uchar seqhou,
                                __global const uchar * const pats, const uchar listNum,
-                               const uchar qian, const uchar hou, const uchar ignore_case, const uchar lian_ignore_case, const uint resultBase) {
+                               const uchar qian, const uchar hou, const uchar ignore_case, const uchar liancihou, const uint resultBase) {
     const size_t id = get_global_id(0);
     __global const uchar * const hash = pInverse[id].d;
     uchar torn_hash[25];
@@ -1175,19 +1183,26 @@ __kernel void tron_score_combo(__global mp_number * const pInverse, __global res
         uchar want = addr[33];
         int score = 0;
         for (int i = 33; i > 33 - (int)lianhou; --i) {
-            uchar a = (uchar)addr[i];
-            bool same;
-            if (lian_ignore_case) {
-                uchar aa = a, ww = want;
-                if (aa >= 'A' && aa <= 'Z') aa = (uchar)(aa + 32);
-                if (ww >= 'A' && ww <= 'Z') ww = (uchar)(ww + 32);
-                same = (aa == ww);
-            } else {
-                same = (a == (uchar)want);
-            }
-            if (same) score++; else break;
+            if (addr[i] == (char)want) score++; else break;
         }
         if (score >= (int)lianhou) hit = true;
+    }
+    if (!hit && liancihou > 0) {
+        uchar want = addr[33];
+        uchar wf = want;
+        if (wf >= 'A' && wf <= 'Z') wf = (uchar)(wf + 32);
+        int cis = 0;
+        bool hasUp = false, hasLo = false;
+        for (int i = 33; i > 0 && cis < 33; --i) {
+            uchar a = (uchar)addr[i];
+            uchar af = a;
+            if (af >= 'A' && af <= 'Z') af = (uchar)(af + 32);
+            if (af != wf) break;
+            cis++;
+            if (a >= 'A' && a <= 'Z') hasUp = true;
+            else if (a >= 'a' && a <= 'z') hasLo = true;
+        }
+        if (cis >= (int)liancihou && hasUp && hasLo) hit = true;
     }
     if (!hit && seqhou > 0) {
         int last = B58_INDEX[(int)addr[33]];
