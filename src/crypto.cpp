@@ -232,18 +232,20 @@ bool buildPrecomp(const std::string& cachePath) {
         fclose(f);
         if (got == want) {
             Point p = precompLoad(0,1);
-            if (pointEq(p, generator())) return true;
+            Point p255 = precompLoad(0,255);
+            if (pointEq(p, generator()) && pointEq(p255, pointMul(fromHex("FF")))) return true;
         }
     }
     Point Pk = generator();
     for (int k=0;k<32;k++) {
         Point T = Pk;
-        for (int b=1;b<=254;b++) { storePrecomp(k,b,T); T = pointAdd(T, Pk); }
+        for (int b=1;b<=255;b++) { storePrecomp(k,b,T); T = pointAdd(T, Pk); }
         for (int j=0;j<8;j++) Pk = pointDbl(Pk);
     }
     // sanity
     if (!pointEq(precompLoad(0,1), generator())) return false;
     if (!pointEq(precompLoad(0,254), pointMul(fromHex("FE")))) return false;
+    if (!pointEq(precompLoad(0,255), pointMul(fromHex("FF")))) return false;
     f = fopenUtf8(cachePath, L"wb");
     if (f) { fwrite(g_precomp.data(), 1, PRECOMP_COUNT*sizeof(PrecompPoint), f); fclose(f); }
     return true;

@@ -1081,7 +1081,7 @@ void tron_result_update(const size_t id, __global const uchar * const hash, __gl
     }
 }
 
-__kernel void tron_score_lianhao(__global mp_number * const pInverse, __global result * const pResult, const uchar hou, const uint resultBase) {
+__kernel void tron_score_lianhao(__global mp_number * const pInverse, __global result * const pResult, const uchar hou, const uchar lian_ignore_case, const uint resultBase) {
     const size_t id = get_global_id(0);
     __global const uchar * const hash = pInverse[id].d;
     uchar torn_hash[25];
@@ -1091,7 +1091,17 @@ __kernel void tron_score_lianhao(__global mp_number * const pInverse, __global r
     uchar want = addr[33];
     int score = 0;
     for (int i = 33; i > 33 - (int)hou; --i) {
-        if (addr[i] == (char)want) score++; else break;
+        uchar a = (uchar)addr[i];
+        bool same;
+        if (lian_ignore_case) {
+            uchar aa = a, ww = want;
+            if (aa >= 'A' && aa <= 'Z') aa = (uchar)(aa + 32);
+            if (ww >= 'A' && ww <= 'Z') ww = (uchar)(ww + 32);
+            same = (aa == ww);
+        } else {
+            same = (a == (uchar)want);
+        }
+        if (same) score++; else break;
     }
     // also detect N-digit ascending Base58 sequence (顺子) in the same run
     int last = B58_INDEX[(int)addr[33]];
@@ -1153,7 +1163,7 @@ __kernel void tron_score_match(__global mp_number * const pInverse, __global res
 __kernel void tron_score_combo(__global mp_number * const pInverse, __global result * const pResult,
                                const uchar lianhou, const uchar seqhou,
                                __global const uchar * const pats, const uchar listNum,
-                               const uchar qian, const uchar hou, const uchar ignore_case, const uint resultBase) {
+                               const uchar qian, const uchar hou, const uchar ignore_case, const uchar lian_ignore_case, const uint resultBase) {
     const size_t id = get_global_id(0);
     __global const uchar * const hash = pInverse[id].d;
     uchar torn_hash[25];
@@ -1165,7 +1175,17 @@ __kernel void tron_score_combo(__global mp_number * const pInverse, __global res
         uchar want = addr[33];
         int score = 0;
         for (int i = 33; i > 33 - (int)lianhou; --i) {
-            if (addr[i] == (char)want) score++; else break;
+            uchar a = (uchar)addr[i];
+            bool same;
+            if (lian_ignore_case) {
+                uchar aa = a, ww = want;
+                if (aa >= 'A' && aa <= 'Z') aa = (uchar)(aa + 32);
+                if (ww >= 'A' && ww <= 'Z') ww = (uchar)(ww + 32);
+                same = (aa == ww);
+            } else {
+                same = (a == (uchar)want);
+            }
+            if (same) score++; else break;
         }
         if (score >= (int)lianhou) hit = true;
     }

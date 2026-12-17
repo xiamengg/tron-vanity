@@ -26,7 +26,7 @@ Point pointAdd(const Point& a, const Point& b);
 Point pointMul(const U256& k);              // k*G
 
 // Precomputed table used by the OpenCL kernel: 8160 affine points (64 bytes each).
-// Layout: index = slot*2040 + i*255 + (b-1), value = b * 256^(8*slot+i) * G, slot=0..3, i=0..7, b=1..254.
+// Layout: index = slot*2040 + i*255 + (b-1), value = b * 256^(8*slot+i) * G, slot=0..3, i=0..7, b=1..255.
 constexpr int PRECOMP_COUNT = 8160;
 struct PrecompPoint { uint32_t x[8]; uint32_t y[8]; }; // little-endian limbs, matches kernel 'point'
 extern std::vector<PrecompPoint> g_precomp;
